@@ -44,15 +44,20 @@ pub struct Scan {
     pub truncated: bool,
 }
 
-/// 扩展名判定：大小写不敏感，且只认 `.glb` / `.gltf` / `.vrm` / `.fbx`。
+/// 扩展名判定：大小写不敏感，认 `.glb` / `.gltf` / `.vrm` / `.fbx`，以及本工具
+/// 导出的 `.air.bin` / `.air.json`。
+///
+/// AIR 是**双扩展名**，不能用 `Path::extension()`（它只会给出 `bin` / `json`），
+/// 必须按完整文件名后缀判断。
 pub fn is_asset(path: &Path) -> bool {
-    match path.extension().and_then(|ext| ext.to_str()) {
-        Some(ext) => matches!(
-            ext.to_ascii_lowercase().as_str(),
-            "glb" | "gltf" | "vrm" | "fbx"
-        ),
-        None => false,
-    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [".glb", ".gltf", ".vrm", ".fbx", ".air.bin", ".air.json"]
+        .iter()
+        .any(|ext| name.ends_with(ext))
 }
 
 /// 相对工作区根的展示路径，统一成正斜杠。
@@ -154,6 +159,9 @@ mod tests {
         // VRM 与 GLB 同一容器，工作区清单里必须能点开。
         assert!(is_asset(Path::new("a.vrm")));
         assert!(is_asset(Path::new("a.VRM")));
+        // 导出的 AIR 是双扩展名：`Path::extension()` 只会给出 bin/json，必须按完整后缀认。
+        assert!(is_asset(Path::new("model.air.bin")));
+        assert!(is_asset(Path::new("model.AIR.JSON")));
         assert!(!is_asset(Path::new("a.png")));
         assert!(!is_asset(Path::new("a")));
     }

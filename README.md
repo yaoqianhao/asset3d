@@ -62,7 +62,7 @@ ai-ide 的 3D 资产导入插件：把 `.fbx` / `.glb` / `.gltf` / `.vrm` 解析
 | `inspect_asset` | read | 解析资产并输出 AIR 摘要：网格/材质/贴图/骨骼/动画/包围盒 + 导入期问题清单。只读，不写盘 |
 | `export_asset` | write | 导出 `.air.bin`（AIRB v1 二进制，几何平铺可直灌顶点缓冲）与/或 `.air.json`（便于 diff 与手改），写盘后立即回读校验 |
 | `preview_asset` | write | 生成离线预览：薄 HTML 骨架 + 若干 `.shard.NN.js` 数据分片，浏览器/Electron 直接打开，无需服务器 |
-| `list_assets` | read | 递归扫描工作区目录，列出所有 `.fbx` / `.glb` / `.gltf` / `.vrm` 及体积（`.vrm` 单独标 `VRM`），便于批量导入前摸家底 |
+| `list_assets` | read | 递归扫描工作区目录，列出所有 `.fbx` / `.glb` / `.gltf` / `.vrm`（以及本工具导出的 `.air.bin` / `.air.json`）及体积（`.vrm` 单独标 `VRM`，AIR 标 `AIR`），便于批量导入前摸家底 |
 | `view_render` | read | 插件面板视图入口（`aiide.view/1`）：把资产折成一棵声明式描述树（概览/材质/贴图/动画/骨骼/导入问题/动作按钮）交给宿主面板渲染；省略 `path` 时列出工作区可打开的资产。只读，不解析动画轨道 |
 | `export_engine_loader` | write | 把引擎侧读取 AIR/AIRB 的 Rust 加载器源码（纯 std + serde）写到指定路径，附格式说明 |
 
@@ -74,13 +74,35 @@ ai-ide 的 3D 资产导入插件：把 `.fbx` / `.glb` / `.gltf` / `.vrm` 解析
 
 常用参数：
 
-- `inspect_asset` / `export_asset` / `preview_asset` 的 `path` 支持工作区相对路径与工作区内绝对路径。
+- `inspect_asset` / `export_asset` / `preview_asset` 的 `path` 支持工作区相对路径与工作区内绝对路径；源也可以是本工具导出的 `.air.bin` / `.air.json`（读回后按同一套流程处理）。
 - `export_asset.format`：`bin` / `json` / `both`（默认 `both`）。
 - `export_asset.animations`、`inspect_asset.animations`：是否解析/导出动画，默认 `true`。
 - `export_asset.embedTextures`：是否把贴图（含 PBR 的法线 / 金属度 / 粗糙度 / 遮蔽 / 自发光）以 base64 内嵌进 AIR，默认 `true`——导出的 AIR 默认自包含，引擎拿到就能渲染；传 `false` 只写贴图元数据，由引擎按 `source_path` 自己找图。
-- `export_asset.textureDir`：可选，按文件名把该目录（工作区相对）里的 png/jpg 自动匹配到材质上再导出。
+- `export_asset.textureDir`：可选，按文件名把该目录（工作区相对）里的 png / jpg / tif 自动匹配到材质上再导出。
 - `preview_asset.maxTriangles`：预览三角形预算，默认 `400000`；`0` 表示不限制。
 - `list_assets.limit` 默认 `200`，`recursive` 默认 `true`。
+
+## 读回导出的 AIR
+
+导出不是单向的：`.air.bin` / `.air.json` 可以像普通资产一样被本工具重新打开。
+
+| 入口 | 行为 |
+|---|---|
+| 视口 | 拖进窗口 / `O` 打开 / `--standalone`，与 FBX、GLB 同一条流程；打开后能继续看 PBR、配贴图、再导出 |
+| 面板 | 「在 3D 视口中打开」「导出 AIR」「预览」都接受 AIR 路径 |
+| 工具 | `inspect_asset` / `export_asset` / `preview_asset` / `list_assets` / `view_render` 全部支持 |
+
+判定**按内容**，不看扩展名：`AIRB` 魔数走二进制解码，JSON 里 `format == "air"` 走文本解析；
+把 `.air.bin` 改名成 `.dat` 也能打开，反过来把普通 glTF 改名成 `.air.json` 不会被当成 AIR 硬解。
+
+读回时会做的事：
+
+1. **版本检查**：`air_version` 高于本工具直接报错（请升级），不猜字段；
+2. **重算统计**：节点/网格/顶点/三角形/骨骼/动画数与几何字节按读到的数据重算，不信任文件里的旧值；
+3. **一致性校验**：索引越界、法线/UV/权重数量不符、动画轨道越界等走同一套 `validate`，问题进 `issues` 展示；
+4. 读回的文档与「从源文件导入」的文档结构完全一致，所以**再导出、再套贴图、再预览都是同一条链路**（可用于 AIR JSON ↔ AIRB 互转、把 AIR 当中间结果继续加工）。
+
+边界：AIR 是归一化后的引擎数据，不是 DCC 交换格式——读回不能还原 FBX 的节点类型、建模历史或 VRM 专有扩展。
 
 ## 白模贴图（给 FBX 白模套准备好的贴图）
 
@@ -169,7 +191,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 ## 能力边界
 
-- **只认 `.fbx` / `.glb` / `.gltf` / `.vrm`**。`.obj` / `.dae` / `.usd` / `.blend` 一概不处理，也不做格式互转。
+- **只认 `.fbx` / `.glb` / `.gltf` / `.vrm`**，外加本工具自己导出的 `.air.bin` / `.air.json`（读回）。`.obj` / `.dae` / `.usd` / `.blend` 一概不处理，也不做格式互转。
 - **只读不查盘**：所有文件访问都走宿主 `host/fs.read` / `host/fs.write` / `host/fs.stat` / `host/fs.list` 原语，插件自己不开文件句柄。因此路径必须落在宿主工作区内——越界路径由宿主闸门拒绝；插件侧不做路径预判，也不绕闸门读盘。
 - **不做纹理转码**：贴图按原字节（base64 或原样）搬运，不解 PNG/JPEG/TIFF、不生成 mipmap、不改色彩空间。**视口进程是例外**——它为了把花纹画出来会解码 PNG/JPEG/TIFF（见「视口」一节），但插件侧的输出仍不动贴图字节。
 - **不烘焙**：节点 TRS 原样进 AIR，顶点保持 mesh 局部空间（蒙皮/骨骼动画都靠节点链与关节矩阵在引擎侧还原）。HTML 预览不做蒙皮变形；视口按绑定姿态做（见「视口」一节）。

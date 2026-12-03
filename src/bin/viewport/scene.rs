@@ -163,6 +163,11 @@ pub fn parse(path: &Path) -> Result<(AirDoc, PathBuf), String> {
         .unwrap_or_default()
         .to_ascii_lowercase();
     let hint = path.to_string_lossy().to_string();
+    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+    // 导出的 AIR 也要能直接拖进视口：按内容判定，扩展名只是提示。
+    if let Some(loaded) = crate::export_core::try_load_air(&bytes, &hint) {
+        return Ok((loaded?, dir));
+    }
     let container = match ext.as_str() {
         "glb" => "glb",
         "gltf" => "gltf",
@@ -172,11 +177,10 @@ pub fn parse(path: &Path) -> Result<(AirDoc, PathBuf), String> {
         "fbx" => "fbx",
         other => {
             return Err(format!(
-                "不认识的扩展名 `.{other}`：视口只支持 .glb / .gltf / .vrm / .fbx"
+                "不认识的扩展名 `.{other}`：视口只支持 .glb / .gltf / .vrm / .fbx，以及本工具导出的 .air.bin / .air.json"
             ))
         }
     };
-    let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut doc = AirDoc::new(container, &hint);
     match ext.as_str() {
         "glb" | "gltf" | "vrm" => {
@@ -1178,6 +1182,39 @@ mod tests {
             base_color: color,
             ..Default::default()
         }
+    }
+
+    /// 导出的 AIR（bin / json）必须能被视口当资产读回并建出场景。
+    #[test]
+    fn exported_air_is_parsed_back() {
+        use crate::export_core;
+        let mut mesh = quad_mesh(Vec::new(), vec![0, 1, 2, 0, 2, 3]);
+        mesh.aabb_min = [-1.0, 0.0, -1.0];
+        mesh.aabb_max = [1.0, 0.0, 1.0];
+        let doc = doc_with(mesh);
+
+        let dir = std::env::temp_dir().join(format!("asset3d-air-parse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cases = [
+            (
+                "model.air.json",
+                export_core::encode_json(&doc).expect("编码 JSON").into_bytes(),
+            ),
+            (
+                "model.air.bin",
+                export_core::encode_bin(&doc).expect("编码 AIRB"),
+            ),
+        ];
+        for (name, bytes) in cases {
+            let path = dir.join(name);
+            std::fs::write(&path, &bytes).unwrap();
+            let (loaded, read_dir) = parse(&path).expect("导出的 AIR 应能被视口读回");
+            assert_eq!(loaded.meshes.len(), 1, "{name}: 网格数");
+            assert_eq!(loaded.meshes[0].positions.len(), 4, "{name}: 顶点数");
+            let scene = build(&loaded, &read_dir).expect("读回的文档应能建场景");
+            assert_eq!(scene.triangle_count, 2, "{name}: 三角形数");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 两个材质段必须切出两个分区，索引区间首尾相接且各自 3 个索引。

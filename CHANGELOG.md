@@ -17,6 +17,15 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：导出的 AIR 能读回来（`.air.bin` / `.air.json` 当资产打开）
+
+- 新增共享入口 `export_core::try_load_air`：按**内容**判定（`AIRB` 魔数 / JSON 的 `format == "air"`），不是 AIR 返回 `None` 让调用方继续按 FBX / glTF 解析——改名的 AIR 能开，改名的 glTF 不会被硬解。
+- 读回统一收尾：版本高于本工具直接报错；重算统计（不信任文件里的旧值）；跑同一套 `validate` 并把导入期 `issues` 去重。
+- 接入点：视口打开/拖放/`--standalone`、插件 `inspect_asset` / `export_asset` / `preview_asset` / `view_render` 全部支持 AIR 源；`list_assets` 把 AIR 单列 `AIR`。
+- 双扩展名识别：工作区扫描与对话框过滤器按完整后缀认 `.air.bin` / `.air.json`（`Path::extension()` 只会给出 `bin` / `json`）。
+- 顺带把「AIR 当源再导出」打通：`.air.json` ↔ `.air.bin` 可以直接互转，也可以读回继续配 PBR 贴图再导出。
+- 单测 +6：AIRB / AIR JSON 读回后通过自检、glTF JSON 不被误判、截断 AIRB 报错、双扩展名识别（插件与视口各一组）、视口能把导出的 AIR 解析成场景。
+
 ### 变更：导出的 AIR 默认自包含（贴图字节随 AIR 走）
 
 - `export_asset.embedTextures` 默认从 `false` 改为 **`true`**：基色 + 法线 / 金属度 / 粗糙度 / 遮蔽 / 自发光全部以 base64 内嵌，引擎拿到就能渲染；显式传 `false` 才只写贴图元数据、由引擎按 `source_path` 自找。

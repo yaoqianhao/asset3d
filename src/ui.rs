@@ -99,7 +99,7 @@ pub fn render_empty(assets: &[(String, u64)], scanned: bool) -> Value {
             "title": "工作区里的资产",
             "children": [{
                 "type": "text",
-                "value": "工作区里没有找到 .fbx / .glb / .gltf / .vrm 资产。",
+                "value": "工作区里没有找到 .fbx / .glb / .gltf / .vrm 资产（也没有本工具导出的 .air.bin / .air.json）。",
             }],
         }));
     }

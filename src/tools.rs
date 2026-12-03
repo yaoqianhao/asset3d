@@ -64,7 +64,7 @@ pub fn catalog() -> Value {
     json!([
         {
             "name": "inspect_asset",
-            "description": "解析工作区内的 .fbx / .glb / .gltf / .vrm 三维资产，输出 AIR 摘要（网格、材质、贴图、骨骼、动画、包围盒）与导入期问题清单。VRM（0.x / 1.0）按其 GLB 容器解析，并在摘要中标注 VRM 版本、humanoid 骨映射与 MToon 材质等情况。只读，不写盘。",
+            "description": "解析工作区内的 .fbx / .glb / .gltf / .vrm 三维资产，输出 AIR 摘要（网格、材质、贴图、骨骼、动画、包围盒）与导入期问题清单。VRM（0.x / 1.0）按其 GLB 容器解析，并在摘要中标注 VRM 版本、humanoid 骨映射与 MToon 材质等情况。本工具导出的 .air.bin / .air.json 也能原样读回检查。只读，不写盘。",
             "risk": "read",
             "parameters": {
                 "type": "object",
@@ -88,7 +88,7 @@ pub fn catalog() -> Value {
         },
         {
             "name": "export_asset",
-            "description": "把 .fbx / .glb / .gltf / .vrm 导入成引擎内核可直接消费的 AIR：导出 .air.bin（AIRB 二进制，几何平铺可直灌顶点缓冲）或 .air.json（便于 diff 与手改）。写盘后立即回读校验。VRM 的 toon 光照 / 描边 / 表情 / 摆裙等专有内容不支持，会以问题清单形式降级说明，不影响导入。",
+            "description": "把 .fbx / .glb / .gltf / .vrm 导入成引擎内核可直接消费的 AIR：导出 .air.bin（AIRB 二进制，几何平铺可直灌顶点缓冲）或 .air.json（便于 diff 与手改）。写盘后立即回读校验。传入的源本身是 AIR 时按原样重编码（可用于格式转换与规范化）。VRM 的 toon 光照 / 描边 / 表情 / 摆裙等专有内容不支持，会以问题清单形式降级说明，不影响导入。",
             "risk": "write",
             "parameters": {
                 "type": "object",
@@ -152,7 +152,7 @@ pub fn catalog() -> Value {
         },
         {
             "name": "list_assets",
-            "description": "递归扫描工作区目录，列出所有 .fbx / .glb / .gltf / .vrm 资产及体积，便于批量导入前先摸清家底。",
+            "description": "递归扫描工作区目录，列出所有 .fbx / .glb / .gltf / .vrm 资产（含本工具导出的 .air.bin / .air.json）及体积，便于批量导入前先摸清家底。",
             "risk": "read",
             "parameters": {
                 "type": "object",
@@ -672,17 +672,20 @@ fn list(host: &Host, args: &Value) -> Result<String, ToolError> {
     let mut total = 0u64;
     for (path, size) in &files {
         total += *size;
+        let lower = path.to_lowercase();
+        let kind = if lower.ends_with(".fbx") {
+            "FBX"
+        } else if lower.ends_with(".vrm") {
+            // 容器是 GLB，但清单里单独标 VRM：用户看到「glTF」会以为扩展名被吞了。
+            "VRM"
+        } else if lower.ends_with(".air.bin") || lower.ends_with(".air.json") {
+            "AIR"
+        } else {
+            "glTF"
+        };
         out.push_str(&format!(
-            "  {path}｜{}｜{}\n",
+            "  {path}｜{}｜{kind}\n",
             util::format_bytes(*size),
-            if path.to_lowercase().ends_with(".fbx") {
-                "FBX"
-            } else if path.to_lowercase().ends_with(".vrm") {
-                // 容器是 GLB，但清单里单独标 VRM：用户看到「glTF」会以为扩展名被吞了。
-                "VRM"
-            } else {
-                "glTF"
-            }
         ));
     }
     out.push_str(&format!("合计 {}\n", util::format_bytes(total)));
@@ -850,6 +853,13 @@ fn load(
     let bytes = host.read_bytes(&rel)?;
     if bytes.is_empty() {
         return Err(ToolError::fail(format!("{rel} 是空文件")));
+    }
+    // 本工具导出的 AIR 也要能当资产读回来：`inspect` / 再导出 / 预览 / 面板都走
+    // 同一条入口，回读的文档和源文件导入出来的结构完全一致。
+    if let Some(loaded) = crate::export_core::try_load_air(&bytes, &rel) {
+        host.progress("读取 AIR");
+        let doc = loaded.map_err(ToolError::fail)?;
+        return Ok((rel, doc));
     }
     let container = util::sniff_container(&rel, &bytes).map_err(ToolError::fail)?;
     host.progress(&format!("解析 {}", container.label()));
@@ -1068,6 +1078,9 @@ fn is_asset_name(name: &str) -> bool {
         || lower.ends_with(".gltf")
         // VRM 就是 GLB 容器：清单扫描漏掉 `.vrm`，批量导入前「先摸家底」就摸不全。
         || lower.ends_with(".vrm")
+        // 本工具导出的 AIR 也当资产：能列出来、能被 inspect / preview / 再导出。
+        || lower.ends_with(".air.bin")
+        || lower.ends_with(".air.json")
 }
 
 fn is_noise_dir(name: &str) -> bool {
@@ -1156,7 +1169,11 @@ mod tests {
         // VRM 是 GLB 容器，清单扫描必须一并收进来。
         assert!(is_asset_name("avatar.vrm"));
         assert!(is_asset_name("Avatar.VRM"));
+        // 导出的 AIR 也是资产：双扩展名要按完整后缀认。
+        assert!(is_asset_name("white.air.bin"));
+        assert!(is_asset_name("White.AIR.JSON"));
         assert!(!is_asset_name("c.png"));
+        assert!(!is_asset_name("notes.air.txt"));
     }
 
     /// `ToolError` 刻意没实现 `Debug`（工具错误只走结构化回执），测试里手动解包。

@@ -157,6 +157,73 @@ fn write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// AIR 回读：把导出的 .air.bin / .air.json 当资产重新打开
+// ---------------------------------------------------------------------------
+
+/// 尝试按 AIR 读取；不是 AIR 就返回 `None`，调用方继续按 FBX / glTF 解析。
+///
+/// 判定完全按**内容**，不看扩展名：`.air.bin` 的真实后缀是 `bin`，改名成 `.dat`
+/// 也该能打开；反过来，把 glTF 改名成 `.air.json` 不该被当成 AIR 硬解。
+/// 两段式：先做一次便宜的头判断，确认像 AIR 才付全量 JSON 解析的代价。
+pub fn try_load_air(bytes: &[u8], hint: &str) -> Option<Result<AirDoc, String>> {
+    if crate::air_bin::looks_like_airb(bytes) {
+        return Some(
+            crate::air_bin::decode(bytes).and_then(|doc| finish_air(doc, hint)),
+        );
+    }
+    if !looks_like_air_json(bytes) {
+        return None;
+    }
+    let doc: AirDoc = match serde_json::from_slice(bytes) {
+        Ok(doc) => doc,
+        // 长得像 JSON 但不是 AIR：交给上层按 .gltf 处理，不要在这里报错。
+        Err(_) => return None,
+    };
+    if doc.format != "air" {
+        return None;
+    }
+    Some(finish_air(doc, hint))
+}
+
+/// 便宜的头判断：JSON 开头 + 前 4 KiB 里同时出现 `"format"` 与 `"air"`。
+///
+/// 不能只看第一个字段的名字：AIR 可能是别人手写/重排过字段的，宁可多解析几次，
+/// 也不要把一份合法 AIR 当成 glTF。
+fn looks_like_air_json(bytes: &[u8]) -> bool {
+    let start = bytes
+        .iter()
+        .position(|byte| !byte.is_ascii_whitespace())
+        .unwrap_or(bytes.len());
+    if bytes.get(start) != Some(&b'{') {
+        return false;
+    }
+    let head = &bytes[..bytes.len().min(4096)];
+    let text = String::from_utf8_lossy(head);
+    text.contains("\"format\"") && text.contains("\"air\"")
+}
+
+/// 读回来的统一收尾：版本检查 + 统计重算 + 一致性校验。
+///
+/// 文件可能是手改过的（AIR 的 JSON 本来就是给人改的），所以校验不能跳过；
+/// `issues` 去重是因为原文件里已经带了一份导入期问题，`finalize` 会再算一遍。
+fn finish_air(mut doc: AirDoc, hint: &str) -> Result<AirDoc, String> {
+    if doc.air_version > crate::air::AIR_VERSION {
+        return Err(format!(
+            "AIR 版本 {} 高于本工具（{}）：请升级 asset3d",
+            doc.air_version,
+            crate::air::AIR_VERSION
+        ));
+    }
+    if doc.source.path.is_empty() {
+        doc.source.path = hint.to_string();
+    }
+    doc.finalize();
+    let mut seen = std::collections::HashSet::new();
+    doc.issues.retain(|issue| seen.insert(issue.clone()));
+    Ok(doc)
+}
+
+// ---------------------------------------------------------------------------
 // 回读自检
 // ---------------------------------------------------------------------------
 
@@ -489,6 +556,88 @@ mod tests {
     ///
     /// 字段带 `skip_serializing_if` 却没有 `default` 的经典陷阱：JSON 里省掉字段，
     /// 回读按必填报错，于是「带一张坏贴图的资产」永远导不出来。
+    /// 导出的 AIRB 必须能原样读回来（含贴图与动画），而且读回后仍通过自检。
+    #[test]
+    fn exported_air_bin_reads_back_as_document() {
+        let mut doc = sample();
+        doc.textures.push(crate::air::AirTexture {
+            index: 0,
+            name: "skin".to_string(),
+            slot: "baseColorTexture".to_string(),
+            mime_type: "image/png".to_string(),
+            width: Some(1),
+            height: Some(1),
+            bytes: 68,
+            embedded: true,
+            data_base64: Some("AA==".to_string()),
+            source_path: None,
+        });
+        doc.materials[0].base_color_texture = Some(0);
+        doc.stats.texture_count = 1;
+        doc.animations.push(crate::air::AirAnimation {
+            name: "walk".to_string(),
+            duration: 1.0,
+            tracks: Vec::new(),
+        });
+
+        let bytes = encode_bin(&doc).expect("编码 AIRB");
+        let loaded = try_load_air(&bytes, "models/white.air.bin")
+            .expect("AIRB 魔数应被识别")
+            .expect("AIRB 应能读回");
+        verify(&doc, &loaded).expect("读回后必须通过自检");
+        assert_eq!(loaded.air_version, crate::air::AIR_VERSION);
+        assert_eq!(loaded.textures.len(), 1);
+        assert!(loaded.textures[0].data_base64.is_some(), "贴图字节要一起读回");
+        assert_eq!(loaded.animations.len(), 1);
+    }
+
+    /// JSON 版同样要能读回：手改过的 AIR 也要能被工具继续消费。
+    #[test]
+    fn exported_air_json_reads_back_as_document() {
+        let mut doc = sample();
+        doc.textures.push(crate::air::AirTexture {
+            index: 0,
+            name: "skin".to_string(),
+            slot: "baseColorTexture".to_string(),
+            mime_type: "image/png".to_string(),
+            width: Some(1),
+            height: Some(1),
+            bytes: 68,
+            embedded: true,
+            data_base64: Some("AA==".to_string()),
+            source_path: None,
+        });
+        doc.materials[0].base_color_texture = Some(0);
+
+        let text = encode_json(&doc).expect("编码 JSON");
+        let loaded = try_load_air(text.as_bytes(), "models/white.air.json")
+            .expect("JSON 应被识别为 AIR")
+            .expect("AIR JSON 应能读回");
+        verify(&doc, &loaded).expect("读回后必须通过自检");
+        assert_eq!(loaded.materials[0].base_color_texture, Some(0));
+    }
+
+    /// 普通 glTF 的 JSON 不能被误当成 AIR 硬解。
+    #[test]
+    fn non_air_json_is_not_mistaken_for_air() {
+        let gltf = br#"{"asset":{"version":"2.0"},"meshes":[],"nodes":[]}"#;
+        assert!(
+            try_load_air(gltf, "models/a.gltf").is_none(),
+            "glTF 应交给 glTF 解析器，不该在这里被吞掉"
+        );
+    }
+
+    /// 截断的 AIRB 必须报错，而不是「读出一份空文档」。
+    #[test]
+    fn truncated_airb_is_reported() {
+        let doc = sample();
+        let mut bytes = encode_bin(&doc).expect("编码 AIRB");
+        bytes.truncate(bytes.len() - 4);
+        let result = try_load_air(&bytes, "models/white.air.bin")
+            .expect("AIRB 魔数应被识别");
+        assert!(result.is_err(), "截断的 AIRB 必须报错");
+    }
+
     #[test]
     fn texture_without_mime_round_trips_json() {
         let mut doc = sample();
