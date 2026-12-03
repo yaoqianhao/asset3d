@@ -112,8 +112,8 @@ pub fn catalog() -> Value {
                     },
                     "embedTextures": {
                         "type": "boolean",
-                        "description": "是否把贴图以 base64 内嵌进 AIR，默认 false",
-                        "default": false
+                        "description": "是否把贴图（含 PBR 的法线/金属度/粗糙度/遮蔽/自发光）以 base64 内嵌进 AIR，默认 true（导出自包含资产）；置 false 时只写贴图元数据，由引擎按 source_path 自己找图",
+                        "default": true
                     },
                     "textureDir": {
                         "type": "string",
@@ -264,7 +264,10 @@ fn inspect(host: &Host, args: &Value) -> Result<String, ToolError> {
 fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
     let path = require_path(args)?;
     let animations = bool_arg(args, "animations", true)?;
-    let embed = bool_arg(args, "embedTextures", false)?;
+    // 导出默认**自包含**：PBR 贴图（基色/法线/金属度/粗糙度/遮蔽/自发光）都以
+    // base64 进 AIR。引擎拿到的是一份能直接渲染的资产，不需要回工作区找贴图；
+    // 想只留路径、让引擎自己加载外部文件时显式传 `embedTextures=false`。
+    let embed = bool_arg(args, "embedTextures", true)?;
     let format = string_arg(args, "format").unwrap_or_else(|| "both".to_string());
     if !matches!(format.as_str(), "bin" | "json" | "both") {
         return Err(ToolError::param(format!(
@@ -854,7 +857,18 @@ fn load(
     let mut doc = AirDoc::new(container.as_str(), &rel);
     match container {
         Container::FbxBinary | Container::FbxAscii => {
-            crate::fbx::import(&mut doc, &bytes, &rel, animations, embed_textures)
+            // FBX 的外部贴图（`textures/xxx.png`）要经宿主读进来：插件没有磁盘
+            // 权限，而 AIR 要自包含就必须真的拿到字节。
+            let dir = rel.rsplit_once('/').map(|(dir, _)| dir.to_string()).unwrap_or_default();
+            let mut fetch = |path: &str| -> Option<Vec<u8>> {
+                let joined = if dir.is_empty() {
+                    path.to_string()
+                } else {
+                    format!("{dir}/{path}")
+                };
+                host.read_bytes(&host.normalize_path(&joined)).ok()
+            };
+            crate::fbx::import(&mut doc, &bytes, &rel, animations, embed_textures, &mut fetch)
                 .map_err(ToolError::fail)?;
         }
         Container::Glb | Container::Gltf | Container::Vrm => {

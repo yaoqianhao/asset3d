@@ -267,7 +267,7 @@ fn main() {
     }
 
     let mut doc = AirDoc::new("fbx", &path);
-    match fbx::import(&mut doc, &bytes, &path, true, false) {
+    match fbx::import(&mut doc, &bytes, &path, true, false, &mut |_rel| None) {
         Ok(()) => {}
         Err(err) => {
             println!("import failed: {err}");

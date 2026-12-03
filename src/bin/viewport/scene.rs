@@ -189,7 +189,11 @@ pub fn parse(path: &Path) -> Result<(AirDoc, PathBuf), String> {
             // 解出来的轨道没人消费。从这一刀起播放头要驱动关节矩阵，没有轨道就没得播。
             crate::gltf::import(&mut doc, &bytes, &hint, true, true, fetch_ref)?;
         }
-        _ => crate::fbx::import(&mut doc, &bytes, &hint, true, true)?,
+        // FBX 的外部贴图按资产同目录解析（越界一律读不到，见 `read_sibling`）。
+        _ => {
+            let mut fetch = |rel: &str| read_sibling(&dir, rel);
+            crate::fbx::import(&mut doc, &bytes, &hint, true, true, &mut fetch)?
+        }
     }
     Ok((doc, dir))
 }

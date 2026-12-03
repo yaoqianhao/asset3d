@@ -44,7 +44,11 @@ pub fn import_doc(source: &Path) -> Result<AirDoc, String> {
     let mut doc = AirDoc::new(container.as_str(), &hint);
     match container {
         Container::FbxBinary | Container::FbxAscii => {
-            crate::fbx::import(&mut doc, &bytes, &hint, true, true)?;
+            // 外部贴图按源文件同目录解析：视口/导出工具都要把「FBX + textures/」
+            // 这种最普通的交付方式读全，否则 AIR 里只有路径没有字节。
+            let base: PathBuf = source.parent().map(Path::to_path_buf).unwrap_or_default();
+            let mut fetch = |rel: &str| -> Option<Vec<u8>> { std::fs::read(base.join(rel)).ok() };
+            crate::fbx::import(&mut doc, &bytes, &hint, true, true, &mut fetch)?;
         }
         // VRM 与 GLB 是同一个容器、同一条解析路径：VRM 专有扩展的识别在
         // `gltf::import` 内部完成（认出来 + 记降级说明，不阻断）。

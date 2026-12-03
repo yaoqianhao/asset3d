@@ -25,12 +25,17 @@ use crate::util;
 ///
 /// `hint` 是源文件在工作区内的相对路径，ufbx 用它解析贴图的相对路径并写进
 /// `Texture::relative_filename`；`embed_textures` 决定是否把贴图字节塞进 AIR。
+///
+/// `fetch` 用来源资产目录解析**外部**贴图（FBX 只把路径存在文件里，字节在旁边的
+/// `textures/` 目录）。插件侧经宿主 `host/fs.read` 读、视口侧直接读盘、纯离线
+/// 工具传 `&mut |_| None`——这样同一份导入逻辑在三种执行环境里都能用。
 pub fn import(
     doc: &mut AirDoc,
     bytes: &[u8],
     hint: &str,
     want_animations: bool,
     embed_textures: bool,
+    fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
 ) -> Result<(), String> {
     let scene = ufbx::load_memory(bytes, load_opts(hint))
         .map_err(|err| format!("FBX 解析失败：{:?} {}", err.type_, err.description))?;
@@ -141,6 +146,7 @@ pub fn import(
             &mut textures,
             &mut texture_slot_of_element,
             embed_textures,
+            fetch,
         ));
     }
     doc.textures = textures;
@@ -252,6 +258,7 @@ fn extract_material(
     textures: &mut Vec<AirTexture>,
     slot_of_element: &mut HashMap<(u32, &'static str), u32>,
     embed_textures: bool,
+    fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
 ) -> AirMaterial {
     let pbr = &mat.pbr;
     // base_factor 在经典 Phong 材质下可能只带 1 个分量（只有 x 有值），
@@ -293,6 +300,7 @@ fn extract_material(
                     textures,
                     slot_of_element,
                     embed_textures,
+                    fetch,
                 );
                 by_tag.entry(tag).or_insert(index);
             }
@@ -306,6 +314,7 @@ fn extract_material(
                     textures,
                     slot_of_element,
                     embed_textures,
+                    fetch,
                 );
             }
         }
@@ -325,6 +334,7 @@ fn extract_material(
             textures,
             slot_of_element,
             embed_textures,
+            fetch,
         ))
     };
     let base_color_texture = by_tag
@@ -413,13 +423,20 @@ fn index_for_texture(
     textures: &mut Vec<AirTexture>,
     slot_of_element: &mut HashMap<(u32, &'static str), u32>,
     embed_textures: bool,
+    fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
 ) -> u32 {
     let key = (tex.element.element_id, tag);
     if let Some(&index) = slot_of_element.get(&key) {
         return index;
     }
     let index = textures.len() as u32;
-    textures.push(build_texture(index, tex, slot_label, embed_textures));
+    textures.push(build_texture(
+        index,
+        tex,
+        slot_label,
+        embed_textures,
+        fetch,
+    ));
     slot_of_element.insert(key, index);
     index
 }
@@ -474,30 +491,48 @@ fn build_texture(
     tex: &ufbx::Texture,
     slot: &str,
     embed_textures: bool,
+    fetch: &mut dyn FnMut(&str) -> Option<Vec<u8>>,
 ) -> AirTexture {
-    let embedded = !tex.content.is_empty();
-    let raw: &[u8] = &tex.content;
-    let (width, height, mime) = util::probe_image_size(raw)
+    use std::borrow::Cow;
+
+    // 字节优先用 FBX 内嵌的 content；没有就按 RelativeFilename 去资产同目录找
+    // （`textures/` 这种布局最常见）。找不到就只留 `source_path`——AIR 里没有
+    // 字节，消费方得自己按路径解析，这正是「贴图没随 AIR 走」的情形。
+    let embedded_in_source = !tex.content.is_empty();
+    let relative = tex.relative_filename.to_string();
+    let filename = tex.filename.to_string();
+    let mut raw: Cow<'_, [u8]> = Cow::Borrowed(&tex.content);
+    if raw.is_empty() && embed_textures {
+        let wanted = if !relative.is_empty() {
+            relative.clone()
+        } else {
+            filename.clone()
+        };
+        if !wanted.is_empty() {
+            if let Some(bytes) = fetch(&wanted) {
+                if !bytes.is_empty() {
+                    raw = Cow::Owned(bytes);
+                }
+            }
+        }
+    }
+    // `embedded` 的含义按「字节是否随 AIR 走」记：源文件内嵌，或导出时读到了外部
+    // 文件，都算有字节。真正承载字节的是 `data_base64`。
+    let embedded = !raw.is_empty();
+    let (width, height, mime) = util::probe_image_size(&raw)
         .map(|(w, h, mime)| (Some(w), Some(h), mime.to_string()))
         .unwrap_or((None, None, String::new()));
-    let name = {
-        let filename = tex.filename.to_string();
-        if filename.is_empty() {
-            format!("texture_{index}")
-        } else {
-            filename
-        }
+    let name = if filename.is_empty() {
+        format!("texture_{index}")
+    } else {
+        filename
     };
-    let source_path = {
-        let relative = tex.relative_filename.to_string();
-        let filename = tex.filename.to_string();
-        if !relative.is_empty() {
-            Some(relative)
-        } else if !filename.is_empty() {
-            Some(filename)
-        } else {
-            None
-        }
+    let source_path = if !relative.is_empty() {
+        Some(relative)
+    } else if !name.is_empty() {
+        Some(name.clone())
+    } else {
+        None
     };
     AirTexture {
         index,
@@ -509,11 +544,17 @@ fn build_texture(
         bytes: raw.len() as u64,
         embedded,
         data_base64: if embed_textures && embedded {
-            Some(BASE64.encode(raw))
+            Some(BASE64.encode(&raw))
         } else {
             None
         },
-        source_path: if embedded { None } else { source_path },
+        // 源文件内嵌的贴图不需要 source_path；外部贴图留着，便于引擎在 AIR 没带
+        // 字节时自己找回。
+        source_path: if embedded_in_source {
+            None
+        } else {
+            source_path
+        },
     }
 }
 
@@ -1308,5 +1349,196 @@ mod tests {
         let packed = pack_skin_slots(&mut acc);
         assert!(packed.weights.iter().all(|w| w.is_finite()), "权重出现 NaN 会让整块蒙皮消失");
         assert_eq!(packed.weights, [0.0f32; 4]);
+    }
+
+    /// 最小 ASCII FBX：一个四边形 + 一个材质 + 一张**外部**贴图（`quad_color.png`）。
+    /// 用来钉住「FBX 只存路径、字节在旁边的文件里」这条交付方式。
+    const EXTERNAL_TEXTURE_FBX: &str = r#"; FBX 7.4.0 project file
+FBXHeaderExtension:  {
+	FBXHeaderVersion: 1003
+	FBXVersion: 7400
+	Creator: "asset3d-test"
+}
+GlobalSettings:  {
+	Version: 1000
+	Properties70:  {
+		P: "UpAxis", "int", "Integer", "",1
+		P: "UpAxisSign", "int", "Integer", "",1
+		P: "FrontAxis", "int", "Integer", "",2
+		P: "FrontAxisSign", "int", "Integer", "",1
+		P: "CoordAxis", "int", "Integer", "",0
+		P: "CoordAxisSign", "int", "Integer", "",1
+		P: "UnitScaleFactor", "double", "Number", "",1
+	}
+}
+Definitions:  {
+	Version: 100
+	Count: 5
+	ObjectType: "Geometry" {
+		Count: 1
+	}
+	ObjectType: "Model" {
+		Count: 1
+	}
+	ObjectType: "Material" {
+		Count: 1
+	}
+	ObjectType: "Texture" {
+		Count: 1
+	}
+	ObjectType: "Video" {
+		Count: 1
+	}
+}
+Objects:  {
+	Geometry: 100000, "Geometry::Quad", "Mesh" {
+		Vertices: *12 {
+			a: -0.5,-0.5,0,0.5,-0.5,0,0.5,0.5,0,-0.5,0.5,0
+		}
+		PolygonVertexIndex: *4 {
+			a: 0,1,2,-4
+		}
+		GeometryVersion: 124
+		LayerElementUV: 0 {
+			Version: 101
+			Name: "UVChannel_1"
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "IndexToDirect"
+			UV: *8 {
+				a: 0,1,1,1,1,0,0,0
+			}
+			UVIndex: *4 {
+				a: 0,1,2,3
+			}
+		}
+		LayerElementNormal: 0 {
+			Version: 101
+			Name: ""
+			MappingInformationType: "ByPolygonVertex"
+			ReferenceInformationType: "Direct"
+			Normals: *12 {
+				a: 0,0,1,0,0,1,0,0,1,0,0,1
+			}
+		}
+		Layer: 0 {
+			Version: 100
+			LayerElement:  {
+				Type: "LayerElementUV"
+				TypedIndex: 0
+			}
+			LayerElement:  {
+				Type: "LayerElementNormal"
+				TypedIndex: 0
+			}
+		}
+	}
+	Model: 200001, "Model::Quad", "Mesh" {
+		Version: 232
+		Properties70:  {
+			P: "Lcl Translation", "Lcl Translation", "", "A",0,0,0
+		}
+	}
+	Material: 300001, "Material::Mat", "" {
+		Version: 102
+		ShadingModel: "phong"
+		MultiLayer: 0
+		Properties70:  {
+			P: "DiffuseColor", "Color", "", "A",1,1,1
+		}
+	}
+	Texture: 400001, "Texture::Diffuse", "" {
+		Type: "TextureVideoClip"
+		Version: 202
+		TextureName: "Texture::Diffuse"
+		Media: "Video::Diffuse"
+		FileName: "quad_color.png"
+		RelativeFilename: "quad_color.png"
+	}
+	Video: 500001, "Video::Diffuse", "Clip" {
+		Type: "Clip"
+		Properties70:  {
+			P: "Path", "KString", "XRefUrl", "", "quad_color.png"
+		}
+		UseMipMap: 0
+		Filename: "quad_color.png"
+		RelativeFilename: "quad_color.png"
+	}
+}
+Connections:  {
+	C: "OO",100000,200001
+	C: "OO",200001,0
+	C: "OO",300001,200001
+	C: "OP",400001,300001, "DiffuseColor"
+	C: "OO",500001,400001
+}
+"#;
+
+    /// 1×1 PNG：只为了让 `probe_image_size` 能认出尺寸与 MIME。
+    const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+    /// FBX 的外部贴图必须经 `fetch` 读进来并内嵌：否则导出的 AIR 只有路径、
+    /// 引擎拿到的是「没有像素的贴图」。
+    #[test]
+    fn external_texture_is_fetched_and_embedded() {
+        let mut doc = AirDoc::new("fbx", "models/quad.fbx");
+        let mut requested: Vec<String> = Vec::new();
+        let mut fetch = |path: &str| -> Option<Vec<u8>> {
+            requested.push(path.replace('\\', "/"));
+            if path.replace('\\', "/").ends_with("quad_color.png") {
+                Some(BASE64.decode(PNG_1X1).expect("测试 PNG"))
+            } else {
+                None
+            }
+        };
+        import(
+            &mut doc,
+            EXTERNAL_TEXTURE_FBX.as_bytes(),
+            "models/quad.fbx",
+            false,
+            true,
+            &mut fetch,
+        )
+        .expect("导入最小 FBX");
+        assert_eq!(doc.materials.len(), 1);
+        let index = doc.materials[0]
+            .base_color_texture
+            .expect("材质应指向基色贴图");
+        let texture = &doc.textures[index as usize];
+        assert!(
+            requested.iter().any(|path| path.ends_with("quad_color.png")),
+            "应当按 RelativeFilename 去取外部贴图，实际请求：{requested:?}"
+        );
+        assert_eq!(texture.mime_type, "image/png");
+        assert_eq!((texture.width, texture.height), (Some(1), Some(1)));
+        assert!(
+            texture.data_base64.is_some(),
+            "外部贴图的字节必须随 AIR 一起走"
+        );
+        assert!(texture.embedded, "有字节就该标记为随 AIR 携带");
+        assert_eq!(texture.source_path.as_deref(), Some("quad_color.png"));
+    }
+
+    /// 文件不在时退回「只有路径」：导出不再自包含，但元数据与槽位仍在。
+    #[test]
+    fn missing_external_texture_keeps_path_only() {
+        let mut doc = AirDoc::new("fbx", "models/quad.fbx");
+        let mut fetch = |_path: &str| -> Option<Vec<u8>> { None };
+        import(
+            &mut doc,
+            EXTERNAL_TEXTURE_FBX.as_bytes(),
+            "models/quad.fbx",
+            false,
+            true,
+            &mut fetch,
+        )
+        .expect("导入最小 FBX");
+        let index = doc.materials[0]
+            .base_color_texture
+            .expect("材质仍应指向贴图（只有路径）");
+        let texture = &doc.textures[index as usize];
+        assert!(texture.data_base64.is_none(), "读不到就不该编造字节");
+        assert_eq!(texture.bytes, 0);
+        assert!(!texture.embedded);
+        assert!(texture.source_path.is_some(), "路径要留给引擎自己找");
     }
 }

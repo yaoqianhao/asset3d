@@ -133,8 +133,8 @@
             "type": "boolean"
           },
           "embedTextures": {
-            "default": false,
-            "description": "是否把贴图以 base64 内嵌进 AIR，默认 false",
+            "default": true,
+            "description": "是否把贴图（含 PBR 的法线/金属度/粗糙度/遮蔽/自发光）以 base64 内嵌进 AIR，默认 true（导出自包含资产）；置 false 时只写贴图元数据，由引擎按 source_path 自己找图",
             "type": "boolean"
           },
           "format": {

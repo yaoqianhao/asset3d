@@ -77,7 +77,7 @@ ai-ide 的 3D 资产导入插件：把 `.fbx` / `.glb` / `.gltf` / `.vrm` 解析
 - `inspect_asset` / `export_asset` / `preview_asset` 的 `path` 支持工作区相对路径与工作区内绝对路径。
 - `export_asset.format`：`bin` / `json` / `both`（默认 `both`）。
 - `export_asset.animations`、`inspect_asset.animations`：是否解析/导出动画，默认 `true`。
-- `export_asset.embedTextures`：是否把贴图以 base64 内嵌进 AIR，默认 `false`。
+- `export_asset.embedTextures`：是否把贴图（含 PBR 的法线 / 金属度 / 粗糙度 / 遮蔽 / 自发光）以 base64 内嵌进 AIR，默认 `true`——导出的 AIR 默认自包含，引擎拿到就能渲染；传 `false` 只写贴图元数据，由引擎按 `source_path` 自己找图。
 - `export_asset.textureDir`：可选，按文件名把该目录（工作区相对）里的 png/jpg 自动匹配到材质上再导出。
 - `preview_asset.maxTriangles`：预览三角形预算，默认 `400000`；`0` 表示不限制。
 - `list_assets.limit` 默认 `200`，`recursive` 默认 `true`。
@@ -141,6 +141,13 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 两条都在回包里逐行说明套了几张、哪几张读不到。也就是说：**在视口里配好贴图，回 IDE 点
 「导出 AIR」同样生效**，不需要重配。
+
+贴图字节默认随 AIR 一起走（`export_asset.embedTextures` 默认 `true`）：
+
+- glTF / GLB / VRM 的内嵌 image、data URI、同目录外部 `uri` 都会读进来；
+- **FBX 的外部贴图也会按 `RelativeFilename` 去资产同目录找**（`textures/` 这种布局很常见），
+  找到就内嵌，找不到才退回「只有路径」；
+- 引擎侧只需要认 `data_base64`，不用回工作区找图。想保留外链就显式传 `embedTextures=false`。
 
 ### 视口里的 PBR 光照
 

@@ -17,6 +17,14 @@ AIGC:
 
 ## [Unreleased]
 
+### 变更：导出的 AIR 默认自包含（贴图字节随 AIR 走）
+
+- `export_asset.embedTextures` 默认从 `false` 改为 **`true`**：基色 + 法线 / 金属度 / 粗糙度 / 遮蔽 / 自发光全部以 base64 内嵌，引擎拿到就能渲染；显式传 `false` 才只写贴图元数据、由引擎按 `source_path` 自找。
+- **FBX 外部贴图真正读进来**：`fbx::import` 新增 `fetch` 回调，按 `RelativeFilename` 去资产同目录取图（插件经宿主 `host/fs.read`、视口直接读盘、离线工具传空回调）。此前 FBX 只内嵌文件里自带的那部分，`FBX + textures/` 这种最常见的交付方式导出的 AIR 只有路径没有字节。
+- `AirTexture.embedded` 语义收口为「字节是否随 AIR 走」：源文件内嵌或导出时读到外部文件都算；`source_path` 仍留给「没带上字节」的场景。
+- 单测 +2：最小 ASCII FBX（外部贴图）经 `fetch` 内嵌成功；文件缺失时退回「只有路径」且不编造字节。
+- 端到端：`quad.fbx + quad_color.png` 经 GUI 导出，AIR 里 `slot=baseColorTexture, mime=image/png, 4×4, 125 B, embedded=true, b64=true`，回读自检通过。
+
 ### 新增：TIFF 贴图支持
 
 - `image` 解码特性加上 `tiff`，视口 `decode` 接受 `ImageFormat::Tiff`（16 位按 RGBA8 保留，不做色调映射）；
