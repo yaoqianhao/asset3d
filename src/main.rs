@@ -23,6 +23,7 @@
 
 mod air;
 mod air_bin;
+mod anim_merge;
 mod command;
 mod export_core;
 mod fbx;
@@ -499,6 +500,7 @@ fn manifest() -> Value {
             let name = tool.get("name").cloned().unwrap_or(Value::Null);
             let path_field = match name.as_str().unwrap_or("") {
                 "export_asset" | "preview_asset" => Some("path"),
+                "merge_animations" => Some("path"),
                 "export_engine_loader" => Some("out"),
                 _ => None,
             };

@@ -50,12 +50,14 @@ pub enum ButtonId {
     Panel,
     /// 贴图绑定面板（白模上色）。
     Textures,
+    /// 把其它动作文件并进当前骨骼网格体。
+    MergeActions,
     ExportAir,
     ExportLoader,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 10] = [
+    pub const ALL: [ButtonId; 11] = [
         ButtonId::Import,
         ButtonId::Play,
         ButtonId::Loop,
@@ -64,6 +66,7 @@ impl ButtonId {
         ButtonId::Bones,
         ButtonId::Panel,
         ButtonId::Textures,
+        ButtonId::MergeActions,
         ButtonId::ExportAir,
         ButtonId::ExportLoader,
     ];
@@ -241,6 +244,7 @@ fn label_of(id: ButtonId, input: &LayoutInput) -> &'static str {
             }
         }
         ButtonId::Textures => "贴图",
+        ButtonId::MergeActions => "合并动作",
         ButtonId::ExportAir => "导出 AIR",
         ButtonId::ExportLoader => "导出 .rs",
     }

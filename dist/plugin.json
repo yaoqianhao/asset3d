@@ -169,6 +169,51 @@
       "risk": "write"
     },
     {
+      "description": "把同一套骨架的多个动作文件（.fbx / .glb / .gltf / .vrm，或本工具导出的 .air.bin / .air.json）并按进一个骨骼网格体，导出一份包含全部动作包的 AIR。轨道按节点路径/名字映射到底模；重名动作自动改名（`walk (2)`），映射不到的轨道会跳过并在回包里计数。底模的几何、材质、贴图保持不变。",
+      "name": "merge_animations",
+      "parameters": {
+        "additionalProperties": false,
+        "properties": {
+          "embedTextures": {
+            "default": true,
+            "description": "是否把底模贴图（含 PBR 通道）以 base64 内嵌进 AIR，默认 true",
+            "type": "boolean"
+          },
+          "format": {
+            "description": "导出格式，默认 both",
+            "enum": [
+              "bin",
+              "json",
+              "both"
+            ],
+            "type": "string"
+          },
+          "out": {
+            "description": "输出路径；省略时写到源文件同目录的 <名字>.merged.air.bin / .merged.air.json",
+            "type": "string"
+          },
+          "path": {
+            "description": "底模：骨骼网格体路径（几何/材质/贴图都以它为准）",
+            "type": "string"
+          },
+          "sources": {
+            "description": "动作文件路径列表，按顺序并入",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "sources"
+        ],
+        "type": "object"
+      },
+      "pathField": "path",
+      "risk": "write"
+    },
+    {
       "description": "生成离线可打开的预览：薄 HTML（模板/索引/元数据）+ 若干 .shard.NN.js 数据分片，浏览器或 Electron 直接打开，无需服务器。只画静态网格与材质（轨道相机、节点层级世界矩阵、贴图、统计面板），不播放骨骼动画、不做蒙皮变形；分片需与 HTML 同目录。",
       "name": "preview_asset",
       "parameters": {

@@ -126,6 +126,41 @@ pub fn catalog() -> Value {
             }
         },
         {
+            "name": "merge_animations",
+            "description": "把同一套骨架的多个动作文件（.fbx / .glb / .gltf / .vrm，或本工具导出的 .air.bin / .air.json）并按进一个骨骼网格体，导出一份包含全部动作包的 AIR。轨道按节点路径/名字映射到底模；重名动作自动改名（`walk (2)`），映射不到的轨道会跳过并在回包里计数。底模的几何、材质、贴图保持不变。",
+            "risk": "write",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "底模：骨骼网格体路径（几何/材质/贴图都以它为准）"
+                    },
+                    "sources": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "动作文件路径列表，按顺序并入"
+                    },
+                    "out": {
+                        "type": "string",
+                        "description": "输出路径；省略时写到源文件同目录的 <名字>.merged.air.bin / .merged.air.json"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["bin", "json", "both"],
+                        "description": "导出格式，默认 both"
+                    },
+                    "embedTextures": {
+                        "type": "boolean",
+                        "description": "是否把底模贴图（含 PBR 通道）以 base64 内嵌进 AIR，默认 true",
+                        "default": true
+                    }
+                },
+                "required": ["path", "sources"],
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "preview_asset",
             "description": "生成离线可打开的预览：薄 HTML（模板/索引/元数据）+ 若干 .shard.NN.js 数据分片，浏览器或 Electron 直接打开，无需服务器。只画静态网格与材质（轨道相机、节点层级世界矩阵、贴图、统计面板），不播放骨骼动画、不做蒙皮变形；分片需与 HTML 同目录。",
             "risk": "write",
@@ -218,6 +253,7 @@ pub fn invoke(host: &Host, tool: &str, args: &Value) -> Result<Value, ToolError>
     let text = match tool {
         "inspect_asset" => inspect(host, args)?,
         "export_asset" => export(host, args)?,
+        "merge_animations" => merge_animations(host, args)?,
         "preview_asset" => preview(host, args)?,
         "list_assets" => list(host, args)?,
         "view_render" => view_render(host, args)?,
@@ -293,49 +329,14 @@ fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
     let mut lines = Vec::new();
     lines.push(format!("导出 AIR：{rel}"));
     lines.extend(texture_lines);
-
-    if format == "bin" || format == "both" {
-        let (target, renamed) = match &wanted_out {
-            Some(raw) => force_extension(host, raw, ".air.bin"),
-            None => (default_output(&rel, ".air.bin"), false),
-        };
-        // 编码 + 回读自检都在 `export_core` 里完成（与视口导出共用同一份实现）。
-        let bytes = crate::export_core::encode_bin(&doc).map_err(ToolError::fail)?;
-        let written = host.write_bytes(&target, &bytes)?;
-        let created = written
-            .get("created")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        lines.push(format!(
-            "  [bin ] {target}｜{}｜{}｜回读一致（结构 + 抽样数值 + AABB 重算）：{} 网格 / {} 顶点 / {} 三角形{}",
-            util::format_bytes(bytes.len() as u64),
-            if created { "新建" } else { "覆盖" },
-            doc.meshes.len(),
-            doc.stats.vertex_count,
-            doc.stats.triangle_count,
-            if renamed { "｜out 后缀已按 format 规范为 .air.bin" } else { "" }
-        ));
-    }
-
-    if format == "json" || format == "both" {
-        let (target, renamed) = match &wanted_out {
-            // json 只认 `.json`：按 format 归一后缀，避免 `format=json` 却写出 `.txt`。
-            Some(raw) => force_extension(host, raw, ".json"),
-            None => (default_output(&rel, ".air.json"), false),
-        };
-        let text = crate::export_core::encode_json(&doc).map_err(ToolError::fail)?;
-        let written = host.write_text(&target, &text)?;
-        let created = written
-            .get("created")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        lines.push(format!(
-            "  [json] {target}｜{}｜{}｜回读一致（结构 + 抽样数值 + AABB 重算）{}",
-            util::format_bytes(text.len() as u64),
-            if created { "新建" } else { "覆盖" },
-            if renamed { "｜out 后缀已按 format 规范为 .json" } else { "" }
-        ));
-    }
+    lines.extend(write_outputs(
+        host,
+        &doc,
+        &format,
+        wanted_out.as_deref(),
+        &rel,
+        &rel,
+    )?);
 
     lines.push(format!(
         "统计：节点 {} / 网格 {} / 顶点 {} / 三角形 {} / 材质 {} / 贴图 {} / 骨骼 {} / 动画 {}",
@@ -362,6 +363,176 @@ fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
             .to_string(),
     );
     Ok(lines.join("\n"))
+}
+
+/// 把同一套骨架的多个动作文件合并进一个骨骼网格体，导出一份包含全部动作的 AIR。
+///
+/// 与 `export_asset` 共用同一套写盘与回读自检；区别只在「文档从哪来」：这里先把
+/// 每个来源的 `animations` 按节点映射并进去（见 [`crate::anim_merge`]），再走导出。
+fn merge_animations(host: &Host, args: &Value) -> Result<String, ToolError> {
+    let path = require_path(args)?;
+    let sources: Vec<String> = args
+        .get("sources")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if sources.is_empty() {
+        return Err(ToolError::param(
+            "sources 需要至少一个动作文件路径（数组）",
+        ));
+    }
+    let format = string_arg(args, "format").unwrap_or_else(|| "both".to_string());
+    if !matches!(format.as_str(), "bin" | "json" | "both") {
+        return Err(ToolError::param(format!(
+            "format 只能是 bin / json / both，收到 `{format}`"
+        )));
+    }
+    let embed = bool_arg(args, "embedTextures", true)?;
+
+    let (rel, mut doc) = load(host, &path, true, embed)?;
+    if doc.meshes.is_empty() {
+        return Err(ToolError::fail(format!(
+            "{rel} 没有网格：底模必须是骨骼网格体，动作文件请放到 sources 里"
+        )));
+    }
+    // 底模自己的贴图绑定照常生效（视口里配好的 `.texmap.json`）。
+    let texture_lines = apply_textures(host, &rel, &mut doc, None)?;
+    if doc.has_errors() {
+        return Err(ToolError::fail(format!(
+            "{rel} 存在 {} 条阻断级问题，已拒绝合并导出：\n{}",
+            doc.errors.len(),
+            doc.error_report()
+        )));
+    }
+
+    let mut lines = vec![format!(
+        "合并动作：底模 {rel}（原有 {} 条动作）",
+        doc.animations.len()
+    )];
+    lines.extend(texture_lines);
+    let mut added = 0usize;
+    let mut renamed = 0usize;
+    let mut dropped = 0usize;
+    let mut empty = 0usize;
+    for source in &sources {
+        let (source_rel, source_doc) = load(host, source, true, embed).map_err(|err| ToolError {
+            code: err.code,
+            message: format!("读取动作文件 `{source}` 失败：{}", err.message),
+        })?;
+        let report = crate::anim_merge::merge_into(&mut doc, &source_doc, &source_rel)
+            .map_err(|err| ToolError::fail(format!("合并 `{source_rel}` 失败：{err}")))?;
+        added += report.added_clips;
+        renamed += report.renamed_clips;
+        dropped += report.dropped_tracks;
+        empty += report.empty_clips;
+        lines.push(format!("  {source_rel} → {}", report.summary()));
+    }
+    if doc.has_errors() {
+        return Err(ToolError::fail(format!(
+            "合并后的文档有 {} 条阻断级问题，已拒绝写出 AIR：\n{}",
+            doc.errors.len(),
+            doc.error_report()
+        )));
+    }
+
+    host.progress("编码合并后的 AIR");
+    let wanted_out = string_arg(args, "out");
+    // 默认产物名：`<名字>.merged.air.bin` / `.merged.air.json`，不覆盖底模自己的导出。
+    let default_stem = default_output(&rel, ".merged");
+    lines.extend(write_outputs(
+        host,
+        &doc,
+        &format,
+        wanted_out.as_deref(),
+        &default_stem,
+        &rel,
+    )?);
+    lines.push(format!(
+        "合并结果：新增 {added} 条动作（重名改名 {renamed}，跳过 {dropped} 条无法映射的轨道，整条丢弃 {empty} 条）；当前共 {} 条",
+        doc.animations.len()
+    ));
+    lines.push(format!(
+        "统计：节点 {} / 网格 {} / 顶点 {} / 三角形 {} / 材质 {} / 贴图 {} / 骨骼 {} / 动画 {}",
+        doc.stats.node_count,
+        doc.stats.mesh_count,
+        doc.stats.vertex_count,
+        doc.stats.triangle_count,
+        doc.stats.material_count,
+        doc.stats.texture_count,
+        doc.stats.skin_count,
+        doc.stats.animation_count
+    ));
+    Ok(lines.join("\n"))
+}
+
+/// 按 `format` 编码并写出 AIR，返回写盘说明行。
+///
+/// `default_stem` 决定省略 `out` 时的默认文件名（导出用源路径本身，合并用
+/// `<名字>.merged`）；`rel` 只用于报错/说明里的源名。
+fn write_outputs(
+    host: &Host,
+    doc: &AirDoc,
+    format: &str,
+    wanted_out: Option<&str>,
+    default_stem: &str,
+    rel: &str,
+) -> Result<Vec<String>, ToolError> {
+    let mut lines = Vec::new();
+    if format == "bin" || format == "both" {
+        let (target, renamed) = match wanted_out {
+            Some(raw) => force_extension(host, raw, ".air.bin"),
+            None => (default_output(default_stem, ".air.bin"), false),
+        };
+        // 编码 + 回读自检都在 `export_core` 里完成（与视口导出共用同一份实现）。
+        let bytes = crate::export_core::encode_bin(doc).map_err(ToolError::fail)?;
+        let written = host.write_bytes(&target, &bytes)?;
+        let created = written
+            .get("created")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        lines.push(format!(
+            "  [bin ] {target}｜{}｜{}｜回读一致（结构 + 抽样数值 + AABB 重算）：{} 网格 / {} 顶点 / {} 三角形{}",
+            util::format_bytes(bytes.len() as u64),
+            if created { "新建" } else { "覆盖" },
+            doc.meshes.len(),
+            doc.stats.vertex_count,
+            doc.stats.triangle_count,
+            if renamed { "｜out 后缀已按 format 规范为 .air.bin" } else { "" }
+        ));
+    }
+    if format == "json" || format == "both" {
+        let (target, renamed) = match wanted_out {
+            // json 只认 `.json`：按 format 归一后缀，避免 `format=json` 却写出 `.txt`。
+            Some(raw) => force_extension(host, raw, ".json"),
+            None => (default_output(default_stem, ".air.json"), false),
+        };
+        let text = crate::export_core::encode_json(doc).map_err(ToolError::fail)?;
+        let written = host.write_text(&target, &text)?;
+        let created = written
+            .get("created")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        lines.push(format!(
+            "  [json] {target}｜{}｜{}｜回读一致（结构 + 抽样数值 + AABB 重算）{}",
+            util::format_bytes(text.len() as u64),
+            if created { "新建" } else { "覆盖" },
+            if renamed { "｜out 后缀已按 format 规范为 .json" } else { "" }
+        ));
+    }
+    if lines.is_empty() {
+        return Err(ToolError::param(format!(
+            "format 只能是 bin / json / both，收到 `{format}`（源：{rel}）"
+        )));
+    }
+    Ok(lines)
 }
 
 /// 把「准备好的贴图」套到材质上，返回要写进回包的几行说明。

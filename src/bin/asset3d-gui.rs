@@ -72,6 +72,9 @@ mod export_core;
 // 所以模块里把「怎么读字节」留给调用方注入。
 #[path = "../texmap.rs"]
 mod texmap;
+// 动作合并：与插件 `merge_animations` 工具共用同一份映射/改名逻辑。
+#[path = "../anim_merge.rs"]
+mod anim_merge;
 
 mod viewport;
 
@@ -1179,6 +1182,8 @@ impl ViewportApp {
                 self.redraw();
             }
             ui::ButtonId::ExportLoader => self.export_loader(),
+            // 把另一个动作文件的动作并进当前骨骼网格体（可反复点，逐个并入）。
+            ui::ButtonId::MergeActions => self.merge_actions(),
         }
     }
 
@@ -1531,6 +1536,63 @@ impl ViewportApp {
         self.save_bindings();
         self.rebuild_scene(false);
         self.set_status("已清除全部贴图绑定", false);
+    }
+
+    /// 把另一个动作文件的动作并进当前骨骼网格体。
+    ///
+    /// 交互刻意做成「一次一个文件、可重复」：动作包通常一堆小文件，多选对话框要
+    /// 处理 Win32 的多选缓冲格式，而逐个并入既能看清每次的结果、也不用一次选全。
+    fn merge_actions(&mut self) {
+        if self.current.is_none() {
+            self.set_status("先导入一个骨骼网格体，再合并动作", true);
+            return;
+        }
+        let owner = hwnd_of_opt(self.window.as_deref());
+        let Some(path) = win32::pick_asset_file(
+            owner,
+            "选择要并入的动作文件",
+            ASSET_FILTER,
+            self.dialog_root().as_deref(),
+        ) else {
+            return;
+        };
+        match self.merge_from_path(&path) {
+            Ok(text) => self.set_status(text, false),
+            Err(err) => {
+                eprintln!("asset3d-gui: 合并 {} 失败：{err}", path.display());
+                self.set_status(format!("合并动作失败：{err}"), true);
+                self.report(0, "merge_failed", &err);
+                if self.selftest.is_none() {
+                    win32::show_error(owner, "asset3d 合并动作失败", &err);
+                }
+            }
+        }
+    }
+
+    /// 合并动作的核心（不含对话框）：解析来源、并入、重建场景、返回状态文案。
+    ///
+    /// 抽出来是为了自测能直接调用——模态对话框一弹，无人值守就卡死了。
+    fn merge_from_path(&mut self, path: &Path) -> Result<String, String> {
+        if self.doc.is_none() {
+            return Err("先导入一个骨骼网格体，再合并动作".to_string());
+        }
+        let name = file_name_of(path);
+        let (source, _) = scene::parse(path)?;
+        let report = {
+            let doc = self.doc.as_mut().ok_or("先导入一个骨骼网格体")?;
+            anim_merge::merge_into(doc, &source, &name)?
+        };
+        self.rebuild_scene(false);
+        self.emit_state();
+        let total = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.animations.len())
+            .unwrap_or(0);
+        Ok(format!(
+            "{name}：{}（当前共 {total} 条动作，导出 AIR 即带上全部）",
+            report.summary()
+        ))
     }
 
     /// 把绑定写回 `<资产>.texmap.json`。失败只提示，不影响当前画面。
@@ -1886,7 +1948,12 @@ impl ViewportApp {
                     after
                 ));
             }
-            5 => self.selftest_shot("02-row-loaded"),
+            5 => {
+                self.selftest_shot("02-row-loaded");
+                // 可选的动作合并：必须在导出步骤（6..12）之前做，否则回读自检拿
+                // 「合并后的文档」去比「合并前的产物」，必然对不上。
+                self.selftest_merge_optional();
+            }
             6 => self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportAir)),
             7 => {
                 self.selftest_tag("air-bin");
@@ -1931,8 +1998,46 @@ impl ViewportApp {
                 ));
                 self.selftest_shot("03-texture-panel");
             }
+            15 => {
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_MERGE").is_some() {
+                    self.selftest_shot("04-merged-actions");
+                } else {
+                    self.selftest_note("未纳入动作合并，跳过 04 截图".to_string());
+                }
+            }
             _ => self.selftest_finish(),
         }
+    }
+
+    /// 自测里的可选动作合并：设了 `ASSET3D_GUI_SELFTEST_MERGE` 才跑。
+    ///
+    /// 路径必须与底模同一套骨架；并入后动作数必须变多，否则记失败。
+    fn selftest_merge_optional(&mut self) {
+        let Some(path) = std::env::var_os("ASSET3D_GUI_SELFTEST_MERGE") else {
+            self.selftest_note("跳过合并动作（未设置 ASSET3D_GUI_SELFTEST_MERGE）".to_string());
+            return;
+        };
+        let before = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.animations.len())
+            .unwrap_or(0);
+        let outcome = self.merge_from_path(Path::new(&path));
+        let after = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.animations.len())
+            .unwrap_or(0);
+        let ok = outcome.is_ok() && after > before;
+        if !ok {
+            if let Some(selftest) = self.selftest.as_mut() {
+                selftest.failed = true;
+            }
+        }
+        self.selftest_note(format!(
+            "合并动作 {:?}：{before} 条 → {after} 条（ok={ok}）",
+            path
+        ));
     }
 
     /// 这一步是否已经可以执行（只拦「等后台事件」的那两步）。

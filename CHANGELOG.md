@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：同一套骨架的多个动作包合并成一个文件
+
+- 新模块 `anim_merge`：按节点**路径**优先、名字（底模内唯一）兜底把源动作的轨道下标翻译到底模空间；映射不到的轨道丢弃并计数，一条都映射不上则报错；重名动作自动改名为 `walk (2)`、`walk (3)`。合并只动 `animations`，几何/材质/贴图/蒙皮取底模。
+- 新工具 `merge_animations`：`path`（骨骼网格体底模）+ `sources`（动作文件数组）+ `format` / `out` / `embedTextures`，产物默认 `<名字>.merged.air.bin` / `.json`，写盘后走同一套回读自检；底模的 `.texmap.json` 绑定照常套用。
+- 视口工具条新增 **合并动作**：逐个选文件并入当前模型，可重复；状态条显示并入条数/改名数/跳过轨道数；之后「导出 AIR」即合并结果。自测新增可选的合并步骤（`ASSET3D_GUI_SELFTEST_MERGE`）与截图。
+- 单测 +8：乱序节点按路径映射、重名改名、部分/全部轨道无法映射、底模无网格拒绝、空轨道动作计数、后缀重名递增。
+
 ### 新增：导出的 AIR 能读回来（`.air.bin` / `.air.json` 当资产打开）
 
 - 新增共享入口 `export_core::try_load_air`：按**内容**判定（`AIRB` 魔数 / JSON 的 `format == "air"`），不是 AIR 返回 `None` 让调用方继续按 FBX / glTF 解析——改名的 AIR 能开，改名的 glTF 不会被硬解。
