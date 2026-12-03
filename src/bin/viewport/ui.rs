@@ -432,7 +432,8 @@ impl Layout {
                         clear,
                     });
                 }
-                let title = format!("贴图绑定 · {tex_total} 个材质");
+                // 行是「材质 × 槽位」，所以标题说「项」而不是「个材质」。
+                let title = format!("贴图绑定 · {tex_total} 项");
                 let footer = if input.tex.footer.is_empty() {
                     None
                 } else {

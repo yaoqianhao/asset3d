@@ -165,8 +165,51 @@ pub struct AirMaterial {
     pub roughness: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_color_texture: Option<u32>,
+    /// 切线空间法线贴图（+Y 向上、R/G/B 编到 0..1）。没有切线属性时消费方按
+    /// 屏幕空间导数自己算 TBN——AIR 不存切线，白模的几何也未必带。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture: Option<u32>,
+    /// glTF 的打包 ORM：`G` = 粗糙度、`B` = 金属度、`R` = 遮蔽。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_texture: Option<u32>,
+    /// 独立的金属度贴图（灰度），与打包 ORM 并存时**优先它**。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_texture: Option<u32>,
+    /// 独立的粗糙度贴图（灰度），与打包 ORM 并存时**优先它**。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub roughness_texture: Option<u32>,
+    /// 遮蔽贴图（取 `R`），`occlusion_strength` 控制强度。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion_texture: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub emissive_texture: Option<u32>,
+    /// 自发光颜色（线性 RGB）。与 `emissive_texture` 相乘。
+    #[serde(default)]
+    pub emissive_factor: [f32; 3],
+    /// 法线贴图强度：`xy * normal_scale`，1.0 为标准。
+    #[serde(default = "default_texture_strength")]
+    pub normal_scale: f32,
+    #[serde(default = "default_texture_strength")]
+    pub occlusion_strength: f32,
     #[serde(default)]
     pub double_sided: bool,
+}
+
+fn default_texture_strength() -> f32 {
+    1.0
+}
+
+/// `AirTexture.slot` 的取值。字符串而不是枚举：AIR 是跨进程/跨版本的落盘格式，
+/// 字符串对未知槽更宽容（旧消费方忽略即可）。
+pub mod slot {
+    pub const BASE_COLOR: &str = "baseColorTexture";
+    pub const NORMAL: &str = "normalTexture";
+    /// 打包 ORM（G 粗糙度 / B 金属度 / R 遮蔽）。
+    pub const METALLIC_ROUGHNESS: &str = "metallicRoughnessTexture";
+    pub const METALLIC: &str = "metallicTexture";
+    pub const ROUGHNESS: &str = "roughnessTexture";
+    pub const OCCLUSION: &str = "occlusionTexture";
+    pub const EMISSIVE: &str = "emissiveTexture";
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

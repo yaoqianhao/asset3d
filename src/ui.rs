@@ -160,7 +160,7 @@ fn overview(rel: &str, doc: &AirDoc) -> Value {
     })
 }
 
-/// 材质表：只列导入后真正会被引擎用到的四个字段（基色 / 金属度 / 粗糙度 / 贴图）。
+/// 材质表：只列导入后真正会被引擎用到的字段（基色 / 金属度 / 粗糙度 / 贴图）。
 fn materials(doc: &AirDoc) -> Value {
     if doc.materials.is_empty() {
         return json!({
@@ -185,6 +185,7 @@ fn materials(doc: &AirDoc) -> Value {
                     cell(&format!("{:.2}", material.metallic)),
                     cell(&format!("{:.2}", material.roughness)),
                     cell(&texture_ref(doc, material.base_color_texture)),
+                    cell(&pbr_slots(material)),
                     cell(if material.double_sided { "双面" } else { "单面" }),
                 ],
             })
@@ -193,7 +194,7 @@ fn materials(doc: &AirDoc) -> Value {
 
     let mut children = vec![json!({
         "type": "table",
-        "columns": ["材质", "基色", "金属度", "粗糙度", "基色贴图", "面"],
+        "columns": ["材质", "基色", "金属度", "粗糙度", "基色贴图", "PBR 贴图", "面"],
         "rows": rows,
     })];
     if doc.materials.len() > MAX_ROWS {
@@ -203,6 +204,34 @@ fn materials(doc: &AirDoc) -> Value {
         }));
     }
     json!({ "type": "group", "title": format!("材质（{}）", doc.materials.len()), "children": children })
+}
+
+/// 材质上已经配好的 PBR 通道，拼成一行短标签（`法线+粗糙+遮蔽`）。
+fn pbr_slots(material: &crate::air::AirMaterial) -> String {
+    let mut slots: Vec<&str> = Vec::new();
+    if material.normal_texture.is_some() {
+        slots.push("法线");
+    }
+    if material.metallic_roughness_texture.is_some() {
+        slots.push("ORM");
+    }
+    if material.metallic_texture.is_some() {
+        slots.push("金属");
+    }
+    if material.roughness_texture.is_some() {
+        slots.push("粗糙");
+    }
+    if material.occlusion_texture.is_some() {
+        slots.push("遮蔽");
+    }
+    if material.emissive_texture.is_some() {
+        slots.push("自发光");
+    }
+    if slots.is_empty() {
+        "—".to_string()
+    } else {
+        slots.join("+")
+    }
 }
 
 /// 贴图表：尺寸 / 体积 / 是否内嵌。槽位（slot）对排查「贴图没生效」最有用。
@@ -502,6 +531,7 @@ mod tests {
             roughness: 0.4,
             base_color_texture: Some(0),
             double_sided: false,
+            ..Default::default()
         });
         doc.textures.push(AirTexture {
             index: 0,

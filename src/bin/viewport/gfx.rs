@@ -1,4 +1,4 @@
-﻿//! 视口的图形侧：surface + 一条网格管线 + 一份深度缓冲。
+//! 视口的图形侧：surface + 一条网格管线 + 一份深度缓冲。
 //!
 //! M-UI-3 第一刀只做「窗口能出像素」（清屏）；第二刀补上静态网格与相机：顶点/索引
 //! 缓冲一次性上传，相机每帧只改 uniform；第三刀补上材质贴图：场景按材质切成若干
@@ -71,6 +71,8 @@ const TIMELINE_FILL_COLOR: [f32; 3] = [1.0, 0.62, 0.24];
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
     light: [f32; 4],
+    /// 相机世界坐标（w 未用）。法线贴图与 PBR 高光都要视线方向，只能在这里传。
+    camera_pos: [f32; 4],
 }
 
 /// 逐分区的材质参数。16 字节对齐（`vec4`）是 uniform 布局的硬要求，
@@ -79,6 +81,14 @@ struct Uniforms {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MaterialUniform {
     base_color: [f32; 4],
+    /// 线性 RGB 自发光颜色（w 未用）。
+    emissive: [f32; 4],
+    /// x = 金属度，y = 粗糙度，z = 法线强度，w = 遮蔽强度。
+    params: [f32; 4],
+    /// x = 有基色贴图，y = 有法线贴图，z = 有打包 ORM，w = 有独立金属度贴图。
+    flags: [f32; 4],
+    /// x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w 未用。
+    flags2: [f32; 4],
 }
 
 /// 参考地板的顶点：位置 + 顶点色。与模型顶点分开布局——网格线不需要 UV，
@@ -171,10 +181,14 @@ pub struct Gfx {
     pipeline: wgpu::RenderPipeline,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
-    /// 材质绑定的布局与两件「兜底资源」：1×1 白纹理、线性重复采样器。
-    /// 没有贴图的材质也照样绑一组，着色器里就不需要 `has_texture` 分支。
+    /// 材质绑定的布局与「兜底资源」：1×1 白纹理、平法线、黑（自发光）、线性重复采样器。
+    /// 没有贴图的材质也照样绑一组，着色器里就不需要按槽位分支。
     material_layout: wgpu::BindGroupLayout,
     white_view: wgpu::TextureView,
+    /// 平法线：采样值 (0.5, 0.5, 1) → 切线空间法线 (0, 0, 1)，等于「不扰动」。
+    flat_normal_view: wgpu::TextureView,
+    /// 纯黑：自发光槽的兜底。
+    black_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
     /// 默认材质的 bind group：场景没有分区（或分区不完整）时直接用它。
     fallback_bind: wgpu::BindGroup,
@@ -289,7 +303,21 @@ impl Gfx {
             }],
         });
 
-        // ---- 材质（group 1）：uniform + 贴图 + 采样器 ----
+        // ---- 材质（group 1）：uniform + 六个贴图槽 + 采样器 ----
+        //
+        // 槽位固定为：1 基色、3 法线、4 打包 ORM、5 金属度、6 粗糙度、7 遮蔽、
+        // 8 自发光。缺哪个就绑兜底纹理，着色器只按 `flags` 决定「要不要乘进去」，
+        // 不需要可选绑定。
+        let texture_entry = |binding: u32| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("asset3d-viewport-material-layout"),
             entries: &[
@@ -303,27 +331,31 @@ impl Gfx {
                     },
                     count: None,
                 },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        // 每个材质只传一张 2D 贴图，不做数组/立方体。
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                texture_entry(1),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(3),
+                texture_entry(4),
+                texture_entry(5),
+                texture_entry(6),
+                texture_entry(7),
+                texture_entry(8),
             ],
         });
 
-        let white_view = create_white_texture(&device, &queue);
+        let white_view = create_solid_texture(&device, &queue, "asset3d-viewport-white", [255, 255, 255, 255]);
+        // 平法线必须是线性值 (0.5, 0.5, 1)，走 sRGB 会被解成 0.21 —— 法线整体歪掉。
+        let flat_normal_view = create_solid_texture(
+            &device,
+            &queue,
+            "asset3d-viewport-flat-normal",
+            [128, 128, 255, 255],
+        );
+        let black_view = create_solid_texture(&device, &queue, "asset3d-viewport-black", [0, 0, 0, 255]);
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("asset3d-viewport-sampler"),
             // Repeat：UV 在 0..1 之外时，贴图重复而不是夹边——提花类资产的 UV
@@ -343,6 +375,10 @@ impl Gfx {
                 contents: bytemuck::bytes_of(&MaterialUniform {
                     // 与第一刀的冷灰蓝一致：没有材质的资产看起来不该和上一版有差别。
                     base_color: [0.62, 0.68, 0.78, 1.0],
+                    emissive: [0.0, 0.0, 0.0, 0.0],
+                    params: [0.0, 0.85, 1.0, 1.0],
+                    flags: [0.0; 4],
+                    flags2: [0.0; 4],
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
@@ -361,6 +397,30 @@ impl Gfx {
                     wgpu::BindGroupEntry {
                         binding: 2,
                         resource: wgpu::BindingResource::Sampler(&sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::TextureView(&flat_normal_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 5,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 6,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 7,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 8,
+                        resource: wgpu::BindingResource::TextureView(&black_view),
                     },
                 ],
             })
@@ -767,6 +827,8 @@ impl Gfx {
             bind_group,
             material_layout,
             white_view,
+            flat_normal_view,
+            black_view,
             sampler,
             fallback_bind,
             bone_layout,
@@ -850,24 +912,65 @@ impl Gfx {
             let bind = match cache.get(&part.material.key) {
                 Some(bind) => Arc::clone(bind),
                 None => {
+                    let material = &part.material;
+                    let flag = |present: bool| if present { 1.0 } else { 0.0 };
                     let uniform = self
                         .device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("asset3d-viewport-material"),
                             contents: bytemuck::bytes_of(&MaterialUniform {
-                                base_color: part.material.base_color,
+                                base_color: material.base_color,
+                                emissive: [
+                                    material.emissive[0],
+                                    material.emissive[1],
+                                    material.emissive[2],
+                                    0.0,
+                                ],
+                                params: [
+                                    material.metallic,
+                                    material.roughness,
+                                    material.normal_scale,
+                                    material.occlusion_strength,
+                                ],
+                                flags: [
+                                    flag(material.texture.is_some()),
+                                    flag(material.normal.is_some()),
+                                    flag(material.metallic_roughness.is_some()),
+                                    flag(material.metallic_texture.is_some()),
+                                ],
+                                flags2: [
+                                    flag(material.roughness_texture.is_some()),
+                                    flag(material.occlusion.is_some()),
+                                    flag(material.emissive_texture.is_some()),
+                                    0.0,
+                                ],
                             }),
                             usage: wgpu::BufferUsages::UNIFORM,
                         });
-                    // 贴图视图只在建 bind group 时借出去一次，之后由 bind group
-                    // 自己持有，所以这里不需要（也无法）clone 句柄。
-                    let uploaded = part
-                        .material
-                        .texture
-                        .as_ref()
-                        .map(|image| upload_texture(&self.device, &self.queue, image));
-                    // 没贴图就绑白纹理：`byte × 1.0` 等于只用 baseColor。
-                    let view = uploaded.as_ref().unwrap_or(&self.white_view);
+                    // 色彩空间按槽位分：颜色类（基色 / 自发光）走 sRGB，数据类
+                    // （法线 / ORM / 金属度 / 粗糙度 / 遮蔽）必须是线性纹理，
+                    // 否则法线会被 gamma 解成歪的、粗糙度整体偏移。
+                    let upload = |image: &Option<Arc<TexImage>>, srgb: bool| {
+                        image
+                            .as_ref()
+                            .map(|image| upload_texture(&self.device, &self.queue, image, srgb))
+                    };
+                    let base = upload(&material.texture, true);
+                    let normal = upload(&material.normal, false);
+                    let mr = upload(&material.metallic_roughness, false);
+                    let metallic = upload(&material.metallic_texture, false);
+                    let roughness = upload(&material.roughness_texture, false);
+                    let occlusion = upload(&material.occlusion, false);
+                    let emissive = upload(&material.emissive_texture, true);
+                    // 没贴图就绑兜底：白 × 系数 = 只用系数，平法线 = 不扰动法线，
+                    // 黑 = 没有自发光。
+                    let base_view = base.as_ref().unwrap_or(&self.white_view);
+                    let normal_view = normal.as_ref().unwrap_or(&self.flat_normal_view);
+                    let mr_view = mr.as_ref().unwrap_or(&self.white_view);
+                    let metallic_view = metallic.as_ref().unwrap_or(&self.white_view);
+                    let roughness_view = roughness.as_ref().unwrap_or(&self.white_view);
+                    let occlusion_view = occlusion.as_ref().unwrap_or(&self.white_view);
+                    let emissive_view = emissive.as_ref().unwrap_or(&self.black_view);
                     let bind = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         // 用材质名做调试标签：抓帧（RenderDoc / PIX）时能直接看出
                         // 哪一段是哪个材质，比 20 个同名 "material-bind" 强。
@@ -884,11 +987,35 @@ impl Gfx {
                             },
                             wgpu::BindGroupEntry {
                                 binding: 1,
-                                resource: wgpu::BindingResource::TextureView(view),
+                                resource: wgpu::BindingResource::TextureView(base_view),
                             },
                             wgpu::BindGroupEntry {
                                 binding: 2,
                                 resource: wgpu::BindingResource::Sampler(&self.sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(normal_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::TextureView(mr_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 5,
+                                resource: wgpu::BindingResource::TextureView(metallic_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 6,
+                                resource: wgpu::BindingResource::TextureView(roughness_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 7,
+                                resource: wgpu::BindingResource::TextureView(occlusion_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 8,
+                                resource: wgpu::BindingResource::TextureView(emissive_view),
                             },
                         ],
                     }));
@@ -1148,6 +1275,10 @@ impl Gfx {
         let uniforms = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             light: LIGHT,
+            camera_pos: {
+                let eye = camera.eye();
+                [eye.x, eye.y, eye.z, 1.0]
+            },
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -1368,9 +1499,17 @@ fn push_quad(out: &mut Vec<GridVertex>, x0: f32, x1: f32, color: [f32; 3], alpha
     ]);
 }
 
-/// 上传一张解码好的贴图。格式取 `Rgba8UnormSrgb`：像素字节原样（PNG 就是 sRGB），
-/// 采样时由硬件转成线性，与着色器里的线性光照计算对齐。
-fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, image: &TexImage) -> wgpu::TextureView {
+/// 上传一张解码好的贴图。
+///
+/// `srgb` 决定纹理解释方式：颜色贴图（基色 / 自发光）用 `Rgba8UnormSrgb`，采样时
+/// 由硬件转成线性；数据贴图（法线 / ORM / 金属度 / 粗糙度 / 遮蔽）必须用
+/// `Rgba8Unorm`——法线存的是方向分量，被当 sRGB 解一次会整体歪掉。
+fn upload_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    image: &TexImage,
+    srgb: bool,
+) -> wgpu::TextureView {
     let width = image.width.max(1);
     let height = image.height.max(1);
     let size = wgpu::Extent3d {
@@ -1384,7 +1523,11 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, image: &TexImage) 
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: if srgb {
+            wgpu::TextureFormat::Rgba8UnormSrgb
+        } else {
+            wgpu::TextureFormat::Rgba8Unorm
+        },
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1403,10 +1546,18 @@ fn upload_texture(device: &wgpu::Device, queue: &wgpu::Queue, image: &TexImage) 
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-/// 1×1 白纹理：没有贴图的材质也绑一张，着色器的采样路径就恒定不用分支。
-fn create_white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
+/// 1×1 纯色纹理：缺贴图的槽位也绑一张，着色器的采样路径就恒定不用分支。
+///
+/// 统一用线性格式：白（1.0）与黑（0.0）在 sRGB / 线性下取值相同，平法线的 0.5
+/// 只有按线性解释才是「不扰动」。颜色贴图的兜底只用到全白，不受影响。
+fn create_solid_texture(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    label: &str,
+    rgba: [u8; 4],
+) -> wgpu::TextureView {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("asset3d-viewport-white"),
+        label: Some(label),
         size: wgpu::Extent3d {
             width: 1,
             height: 1,
@@ -1415,14 +1566,14 @@ fn create_white_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::Tex
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format: wgpu::TextureFormat::Rgba8Unorm,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     // 必须真写进去：新建纹理的内容是未定义的，某些驱动上会全 0（材质全黑）。
     queue.write_texture(
         texture.as_image_copy(),
-        &[255u8, 255, 255, 255],
+        &rgba,
         wgpu::ImageDataLayout {
             offset: 0,
             bytes_per_row: Some(4),

@@ -17,6 +17,17 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：完整 PBR 贴图（法线 / 金属度 / 粗糙度 / 遮蔽 / 自发光）
+
+- **AIR 材质扩成七个贴图槽**：`baseColor`（原有）、`normalTexture`、`metallicTexture`、`roughnessTexture`、`metallicRoughnessTexture`（glTF 打包 ORM）、`occlusionTexture`、`emissiveTexture`，外加 `emissiveFactor` / `normalScale` / `occlusionStrength` 三个系数。全部是**可选附加字段**（`#[serde(default)]` + 空值不序列化）：旧 AIR 文件照常读，旧消费方忽略新字段即可，`AIR_VERSION` 不升。
+- **glTF 导入**：`normalTexture` / `metallicRoughnessTexture` / `occlusionTexture` / `emissiveTexture` + `emissiveFactor` + `normalTexture.scale` + `occlusionTexture.strength` 全部带进 AIR，并给贴图补上槽位名。
+- **FBX 导入**：按材质属性名（`NormalMap` / `Bump` / `Metalness` / `Roughness` / `AmbientColor` / `EmissiveColor`）分槽，再用 ufbx 的强类型 `pbr.*` / `fbx.*` 贴图槽兜底；`BumpFactor` 映射成法线强度。同一张图被不同槽位引用时各留一条元数据（键从「元素 id」改成「元素 id + 槽位」）。
+- **视口着色器升级**：GGX 高光 + Lambert 漫反射 + 环境项；法线贴图用屏幕空间导数构造 TBN（不要求 AIR 存切线）；独立金属度/粗糙度优先于打包 ORM；颜色贴图走 sRGB、数据贴图走线性纹理；自发光贴图会把 `emissiveFactor` 从黑色抬到 1。
+- **贴图面板改成「材质 × 槽位」行**：每个材质 7 行（基色 / 法线 / 金属度 / 粗糙度 / 金属+粗糙(ORM) / 遮蔽 / 自发光），选图、拖放、清除都按行定位；自动匹配先按文件名关键词分槽，再按材质名打分。
+- **绑定文件 v2**：每条绑定带 `slot`；v1 文件（无 `slot`）按基色读回。空表照写。
+- **IDE 面板**：材质表新增「PBR 贴图」列，一眼看出哪些通道已配。
+- **单测 +10 条**：槽位关键词识别、v1 绑定兼容、按槽位套用、按槽位自动匹配、打包 ORM 的「仅在无独立通道时补」、自发光系数抬升等；插件 94 条 / 视口 118 条全绿。
+
 ### 新增：白模贴图（给 FBX 白模套准备好的贴图）
 
 - **视口「贴图」面板**（工具条 `贴图`，快捷键 `T`）：右侧按材质列出全部材质，每行可 `选图` / `清除`，顶部 `自动匹配`（`M`）按文件名配图；把 png/jpg 拖进窗口会套到当前选中的材质。改绑定只重建场景，相机与播放头不动，状态条说明套上了哪张、多大。

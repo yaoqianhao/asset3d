@@ -1,32 +1,58 @@
-//! 视口的着色器（M-UI-3 第二刀 + 第三刀材质贴图 + M-UI-4 第二刀骨骼蒙皮）。
+//! 视口的着色器（M-UI-3 第二刀 + 第三刀材质贴图 + M-UI-4 第二刀骨骼蒙皮
+//! + 白模 PBR 贴图）。
 //!
-//! 第二刀只做「把三角形画出来」；第三刀补上 baseColorFactor 与 baseColorTexture：
-//! 采样贴图 × 材质基色，仍是一个方向光 + 一点边缘提亮，不做 PBR、法线贴图、
-//! 金属度/粗糙度。判据是「能看出模型长什么样、花纹对不对」。
+//! 第二刀只做「把三角形画出来」；第三刀补上 baseColorFactor 与 baseColorTexture。
+//! 这一刀把材质扩成完整 PBR 通道：基色 / 法线 / 打包 ORM（G 粗糙度、B 金属度、
+//! R 遮蔽）/ 独立金属度 / 独立粗糙度 / 遮蔽 / 自发光。
 //!
-//! M-UI-4 第二刀加蒙皮：顶点带 4 个关节槽位与权重，`group(2)` 是一张平铺的
-//! 只读 storage buffer（`jointWorld × inverseBindMatrix`）。权重全零的顶点
-//! 跳过蒙皮——它的位置已经是世界空间（CPU 侧烘过节点矩阵），静态资产零开销。
+//! 三个刻意的取舍：
+//! 1. **不存切线**：AIR 没有切线属性，白模的几何也未必带；法线贴图用屏幕空间导数
+//!    构造 TBN（`dpdx/dpdy`），所有带 UV 的网格都能用，代价是 UV 严重拉伸处会有
+//!    一点误差。
+//! 2. **独立通道优先于打包 ORM**：用户在面板上单独挑的金属度 / 粗糙度不能被一张
+//!    旧的打包图盖掉。
+//! 3. **光照是「能看清材质」级别的 PBR**：GGX 高光 + Lambert 漫反射 + 一点环境项
+//!    与轮廓光，不做 IBL、不做能量守恒的多次反弹。判据是「换成金属/粗糙度不同的
+//!    贴图，画面要能看出差别」。
 //!
 //! 三套绑定：`group(0)` 每帧不变的相机与光照，`group(1)` 逐分区材质，
 //! `group(2)` 骨骼矩阵——换材质只换 bind group，不重建管线。
+
+const PI: f32 = 3.14159265;
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
     // xyz = 方向光（世界空间，指向光源），w 未用。用 vec4 是为了 16 字节对齐。
     light: vec4<f32>,
+    // 相机世界坐标（w 未用）：法线贴图与高光都需要视线方向。
+    camera_pos: vec4<f32>,
 };
 
 struct Material {
     // glTF 的 baseColorFactor / FBX 的 DiffuseColor，已 clamp 到 0..1。
     base_color: vec4<f32>,
+    // 线性 RGB 自发光（w 未用）。
+    emissive: vec4<f32>,
+    // x = 金属度，y = 粗糙度，z = 法线强度，w = 遮蔽强度。
+    params: vec4<f32>,
+    // x = 有基色贴图，y = 有法线贴图，z = 有打包 ORM，w = 有独立金属度贴图。
+    flags: vec4<f32>,
+    // x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w 未用。
+    flags2: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(1) @binding(0) var<uniform> m: Material;
-// 没有贴图的材质也走同一条路径：绑一张 1×1 白纹理，着色器里就不用分支了。
-@group(1) @binding(1) var tex: texture_2d<f32>;
+// 固定七个采样槽：没有贴图时绑兜底纹理（白 / 平法线 / 黑），着色器里只按 flags
+// 决定要不要乘进去，不需要可选绑定。
+@group(1) @binding(1) var base_tex: texture_2d<f32>;
 @group(1) @binding(2) var samp: sampler;
+@group(1) @binding(3) var normal_tex: texture_2d<f32>;
+@group(1) @binding(4) var mr_tex: texture_2d<f32>;
+@group(1) @binding(5) var metallic_tex: texture_2d<f32>;
+@group(1) @binding(6) var roughness_tex: texture_2d<f32>;
+@group(1) @binding(7) var occlusion_tex: texture_2d<f32>;
+@group(1) @binding(8) var emissive_tex: texture_2d<f32>;
 // 全体关节矩阵，按顶点里的索引随机访问。运行时长度数组，容量由缓冲大小决定。
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 
@@ -84,21 +110,122 @@ fn vs_main(in: VsIn) -> VsOut {
     return out;
 }
 
+/// 用屏幕空间导数构造切线基（不需要 AIR 存切线）。
+///
+/// 返回已经正交化到法线所在平面的 (T, B)。UV 退化成一条线时 T/B 会接近 0，
+/// 调用方按「没有法线贴图」处理即可。
+struct TangentBasis {
+    t: vec3<f32>,
+    b: vec3<f32>,
+};
+
+fn tangent_basis(world: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> TangentBasis {
+    let dp1 = dpdx(world);
+    let dp2 = dpdy(world);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let tangent = dp2perp * duv1.x + dp1perp * duv2.x;
+    let bitangent = dp2perp * duv1.y + dp1perp * duv2.y;
+    let limit = max(max(dot(tangent, tangent), dot(bitangent, bitangent)), 1e-12);
+    let scale = inverseSqrt(limit);
+    var basis: TangentBasis;
+    basis.t = tangent * scale;
+    basis.b = bitangent * scale;
+    return basis;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.normal);
+    var n = normalize(in.normal);
+    let v = normalize(u.camera_pos.xyz - in.world);
     let l = normalize(u.light.xyz);
-    // 双面：法线朝背后时翻过来，否则背面全黑，看起来像破面。
-    let facing = select(-n, n, dot(n, l) >= 0.0);
-    let diff = max(dot(facing, l), 0.0);
 
-    // 贴图是 sRGB 格式，采样时硬件已转成线性；baseColorFactor 在 glTF 里本就是
-    // 线性值，两者直接相乘即物理上说的 albedo。
-    let albedo = m.base_color.rgb * textureSample(tex, samp, in.uv).rgb;
-    // 环境项给到 0.35：纯方向光下背光面全是死黑，资产细节看不出来。
-    let lit = albedo * (0.35 + 0.65 * diff);
+    // 双面：法线背向相机时翻过来，否则背面全黑，看起来像破面。
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+
+    // ---- 法线贴图 ----
+    if (m.flags.y > 0.5) {
+        let sampled = textureSample(normal_tex, samp, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+        let scaled = vec2<f32>(sampled.x, sampled.y) * m.params.z;
+        // 重正交化：只让贴图扰动 xy，z 由「单位长度」反推，避免贴图本身不归一时法线爆掉。
+        let nz = sqrt(max(1.0 - dot(scaled, scaled), 0.0));
+        let basis = tangent_basis(in.world, n, in.uv);
+        let perturbed = basis.t * scaled.x + basis.b * scaled.y + n * nz;
+        if (dot(perturbed, perturbed) > 1e-12) {
+            n = normalize(perturbed);
+        }
+    }
+
+    // ---- 基色与 PBR 系数 ----
+    var albedo = m.base_color.rgb;
+    if (m.flags.x > 0.5) {
+        // 贴图是 sRGB 格式，采样时硬件已转成线性；baseColorFactor 在 glTF 里本就是
+        // 线性值，两者直接相乘即物理上说的 albedo。
+        albedo = albedo * textureSample(base_tex, samp, in.uv).rgb;
+    }
+    var metallic = m.params.x;
+    var roughness = clamp(m.params.y, 0.04, 1.0);
+    var ao = 1.0;
+    if (m.flags.z > 0.5) {
+        // glTF 打包 ORM：G = 粗糙度，B = 金属度，R = 遮蔽。
+        let orm = textureSample(mr_tex, samp, in.uv);
+        roughness = roughness * orm.g;
+        metallic = metallic * orm.b;
+        ao = orm.r;
+    }
+    if (m.flags.w > 0.5) {
+        metallic = metallic * textureSample(metallic_tex, samp, in.uv).r;
+    }
+    if (m.flags2.x > 0.5) {
+        roughness = roughness * textureSample(roughness_tex, samp, in.uv).r;
+    }
+    if (m.flags2.y > 0.5) {
+        ao = textureSample(occlusion_tex, samp, in.uv).r;
+    }
+    metallic = clamp(metallic, 0.0, 1.0);
+    roughness = clamp(roughness, 0.04, 1.0);
+    // 遮蔽强度：0 = 忽略 AO，1 = 全量。
+    let occlusion = mix(1.0, clamp(ao, 0.0, 1.0), clamp(m.params.w, 0.0, 1.0));
+
+    var emissive = max(m.emissive.rgb, vec3<f32>(0.0));
+    if (m.flags2.z > 0.5) {
+        emissive = emissive * textureSample(emissive_tex, samp, in.uv).rgb;
+    }
+
+    // ---- 光照：GGX 高光 + Lambert 漫反射 + 环境项 ----
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 1e-4);
+    let h = normalize(l + v);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+
+    // 电介质反射率固定 0.04，金属用基色当 F0。
+    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / max(PI * denom * denom, 1e-6);
+    let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdh, 5.0);
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4)) * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
+    let spec = d * f * g / max(4.0 * ndl * ndv, 1e-4);
+
+    // 方向光强度 2.4：与上一版的观感接近（那版是 0.65 * NdotL 的固定照明）。
+    let light_color = vec3<f32>(1.0) * 2.4;
+    let diffuse = albedo * (1.0 - metallic) * (1.0 / PI);
+    let direct = (diffuse + spec) * light_color * ndl;
+    // 环境项给到 0.35：纯方向光下背光面全是死黑，资产细节看不出来；被 AO 压暗。
+    let ambient = albedo * (1.0 - metallic) * 0.35 * occlusion;
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
-    let rim = pow(1.0 - abs(dot(facing, normalize(-in.world))), 3.0) * 0.10;
+    let rim = pow(1.0 - ndv, 3.0) * 0.10;
+
+    var color = direct + ambient + emissive + vec3<f32>(rim, rim, rim);
+    // 轻量色调映射：高光不至于爆成一片白；emissive 很强时也还能看出形状。
+    color = color / (color + vec3<f32>(1.0));
     // alpha 恒为 1：本刀不做透明排序，半透明资产按不透明画（只取它的颜色）。
-    return vec4<f32>(lit + vec3<f32>(rim, rim, rim), 1.0);
+    return vec4<f32>(color, 1.0);
 }

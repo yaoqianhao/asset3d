@@ -28,7 +28,10 @@ use crate::air::{AirDoc, AirMaterial, AirTexture, MaterialPart};
 use crate::util;
 
 /// 绑定文件的版本。字段增删必须升版本，读端遇到更高的版本按「不认识」报错。
-pub const BINDINGS_VERSION: u32 = 1;
+///
+/// v1 只有「材质 → 一张图」（基色）；v2 起每条绑定带槽位（基色 / 法线 / 金属度 /
+/// 粗糙度 / 打包 ORM / 遮蔽 / 自发光）。v1 文件照常能读：缺槽位按基色处理。
+pub const BINDINGS_VERSION: u32 = 2;
 
 /// 绑定文件后缀：`model.fbx` → `model.fbx.texmap.json`。
 pub const SIDECAR_SUFFIX: &str = ".texmap.json";
@@ -41,9 +44,97 @@ pub const IMAGE_EXTS: [&str; 3] = ["png", "jpg", "jpeg"];
 
 // ---------------------------------------------------------------------------
 // 数据结构
+/// 材质上的贴图槽位。
+///
+/// 与 AIR 的字段一一对应：基色 / 法线 / 独立金属度 / 独立粗糙度 / 打包 ORM（glTF
+/// 的 G=粗糙度、B=金属度、R=遮蔽）/ 环境遮蔽 / 自发光。打包与独立槽并存时，
+/// 视口按「独立优先」采样——用户在面板上单独挑的图不能被一张旧的打包图盖掉。
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default, Serialize, Deserialize,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum Slot {
+    #[default]
+    BaseColor,
+    Normal,
+    Metallic,
+    Roughness,
+    /// glTF 的打包 ORM 贴图（一个通道组），只能整张绑定。
+    MetallicRoughness,
+    Occlusion,
+    Emissive,
+}
+
+impl Slot {
+    /// 面板顺序：基色 → 法线 → 金属度 → 粗糙度 → 打包 ORM → 遮蔽 → 自发光。
+    pub const ALL: [Slot; 7] = [
+        Slot::BaseColor,
+        Slot::Normal,
+        Slot::Metallic,
+        Slot::Roughness,
+        Slot::MetallicRoughness,
+        Slot::Occlusion,
+        Slot::Emissive,
+    ];
+
+    /// 给用户看的槽位名（面板状态行）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Slot::BaseColor => "基色",
+            Slot::Normal => "法线",
+            Slot::Metallic => "金属度",
+            Slot::Roughness => "粗糙度",
+            Slot::MetallicRoughness => "金属+粗糙(ORM)",
+            Slot::Occlusion => "环境遮蔽",
+            Slot::Emissive => "自发光",
+        }
+    }
+
+    /// 写进 `AirTexture.slot` 的字符串（与 AIR 的口径一致）。
+    pub fn air_slot(self) -> &'static str {
+        match self {
+            Slot::BaseColor => crate::air::slot::BASE_COLOR,
+            Slot::Normal => crate::air::slot::NORMAL,
+            Slot::Metallic => crate::air::slot::METALLIC,
+            Slot::Roughness => crate::air::slot::ROUGHNESS,
+            Slot::MetallicRoughness => crate::air::slot::METALLIC_ROUGHNESS,
+            Slot::Occlusion => crate::air::slot::OCCLUSION,
+            Slot::Emissive => crate::air::slot::EMISSIVE,
+        }
+    }
+
+    /// 材质上这个槽位当前指向哪张贴图。
+    pub fn index(self, material: &AirMaterial) -> Option<u32> {
+        match self {
+            Slot::BaseColor => material.base_color_texture,
+            Slot::Normal => material.normal_texture,
+            Slot::Metallic => material.metallic_texture,
+            Slot::Roughness => material.roughness_texture,
+            Slot::MetallicRoughness => material.metallic_roughness_texture,
+            Slot::Occlusion => material.occlusion_texture,
+            Slot::Emissive => material.emissive_texture,
+        }
+    }
+
+    /// 把材质上这个槽位指向 `index`。
+    pub fn set_index(self, material: &mut AirMaterial, index: u32) {
+        match self {
+            Slot::BaseColor => material.base_color_texture = Some(index),
+            Slot::Normal => material.normal_texture = Some(index),
+            Slot::Metallic => material.metallic_texture = Some(index),
+            Slot::Roughness => material.roughness_texture = Some(index),
+            Slot::MetallicRoughness => material.metallic_roughness_texture = Some(index),
+            Slot::Occlusion => material.occlusion_texture = Some(index),
+            Slot::Emissive => material.emissive_texture = Some(index),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 数据结构
 // ---------------------------------------------------------------------------
 
-/// 一条绑定：某个材质用哪张图片。
+/// 一条绑定：某个材质的某个槽位用哪张图片。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Binding {
     /// 材质在 `AirDoc::materials` 里的下标。
@@ -51,31 +142,40 @@ pub struct Binding {
     /// 材质名，只作人类可读的备份：资产重新导出后下标可能漂移，名字还在。
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub material_name: String,
+    /// 槽位。v1 的绑定文件没有这个字段，读回时按基色处理（那时只有基色一个槽）。
+    #[serde(default)]
+    pub slot: Slot,
     /// 贴图路径。相对路径按「源资产所在目录」解析，绝对路径原样用。
     pub texture: String,
 }
 
-/// 一次资产的完整绑定表。按 `material` 去重并保持有序。
+/// 一次资产的完整绑定表。按 `(material, slot)` 去重并保持有序。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bindings {
     items: Vec<Binding>,
 }
 
 impl Bindings {
-    pub fn get(&self, material: usize) -> Option<&str> {
+    pub fn get(&self, material: usize, slot: Slot) -> Option<&str> {
         self.items
             .iter()
-            .find(|binding| binding.material == material)
+            .find(|binding| binding.material == material && binding.slot == slot)
             .map(|binding| binding.texture.as_str())
     }
 
-    /// 设置 / 覆盖一条绑定。同一个材质只会留一条。
-    pub fn set(&mut self, material: usize, material_name: &str, texture: impl Into<String>) {
+    /// 设置 / 覆盖一条绑定。同一材质的同一槽位只会留一条。
+    pub fn set(
+        &mut self,
+        material: usize,
+        material_name: &str,
+        slot: Slot,
+        texture: impl Into<String>,
+    ) {
         let texture = texture.into();
         if let Some(existing) = self
             .items
             .iter_mut()
-            .find(|binding| binding.material == material)
+            .find(|binding| binding.material == material && binding.slot == slot)
         {
             existing.material_name = material_name.to_string();
             existing.texture = texture;
@@ -84,15 +184,25 @@ impl Bindings {
         self.items.push(Binding {
             material,
             material_name: material_name.to_string(),
+            slot,
             texture,
         });
-        self.items.sort_by_key(|binding| binding.material);
+        self.items
+            .sort_by_key(|binding| (binding.material, binding.slot));
     }
 
-    pub fn clear(&mut self, material: usize) -> bool {
+    pub fn clear(&mut self, material: usize, slot: Slot) -> bool {
+        let before = self.items.len();
+        self.items
+            .retain(|binding| binding.material != material || binding.slot != slot);
+        before != self.items.len()
+    }
+
+    /// 清掉某个材质的全部槽位，返回清掉的条数。
+    pub fn clear_material(&mut self, material: usize) -> usize {
         let before = self.items.len();
         self.items.retain(|binding| binding.material != material);
-        before != self.items.len()
+        before - self.items.len()
     }
 
     pub fn clear_all(&mut self) {
@@ -151,8 +261,13 @@ impl Bindings {
         }
         let mut out = Self::default();
         for binding in file.bindings {
-            // 同一材质出现两次时后者覆盖前者，与 GUI 的「再选一次就是改」一致。
-            out.set(binding.material, &binding.material_name, binding.texture);
+            // 同一材质同一槽位出现两次时后者覆盖前者，与 GUI 的「再选一次就是改」一致。
+            out.set(
+                binding.material,
+                &binding.material_name,
+                binding.slot,
+                binding.texture,
+            );
         }
         Ok(out)
     }
@@ -441,11 +556,13 @@ fn tokens(text: &str) -> Vec<String> {
     out
 }
 
-/// 自动匹配：给每个材质挑一张最像的贴图。
+/// 自动匹配：按「文件名里的槽位关键词 + 材质名」给每个 (材质, 槽位) 挑图。
 ///
-/// 两条保守规则（宁可漏配，不可错配）：
+/// 三条保守规则（宁可漏配，不可错配）：
 /// - 两个候选打平 → 跳过并记进 `ambiguous`，让人自己选；
-/// - 已经绑定过的材质默认不动（`overwrite=false`），自动匹配只补空位。
+/// - 已经绑定过、或资产自带贴图的槽位默认不动（`overwrite=false`）；
+/// - 打包 ORM 只在「独立金属度 / 粗糙度都没配上」时补，避免一张打包图把用户
+///   单独挑的通道盖掉。
 pub fn auto_match(
     doc: &AirDoc,
     candidates: &[Candidate],
@@ -457,55 +574,175 @@ pub fn auto_match(
         candidates: candidates.len(),
         ..Default::default()
     };
+    // 先把候选按槽位分类：每个槽位都要筛一遍，分类只做一次。
+    let classified: Vec<(Slot, &Candidate, String)> = candidates
+        .iter()
+        .map(|candidate| {
+            let stem = stem_of(candidate);
+            (slot_of(&stem), candidate, stem)
+        })
+        .collect();
+
     for (index, material) in doc.materials.iter().enumerate() {
-        if !overwrite && bindings.get(index).is_some() {
-            continue;
-        }
-        let mut best: Option<(u32, &Candidate)> = None;
-        let mut second = 0u32;
-        for candidate in candidates {
-            let stem = Path::new(&candidate.path)
-                .file_stem()
-                .map(|stem| stem.to_string_lossy().to_string())
-                .unwrap_or_else(|| candidate.label.clone());
-            let score = score(&material.name, &stem);
-            if score == 0 {
+        let label = material_label(material, index);
+        // 独立槽位先来；打包 ORM 单独处理。
+        let mut separate_metal = false;
+        let mut separate_rough = false;
+        for slot in [
+            Slot::BaseColor,
+            Slot::Normal,
+            Slot::Metallic,
+            Slot::Roughness,
+            Slot::Occlusion,
+            Slot::Emissive,
+        ] {
+            if !overwrite
+                && (bindings.get(index, slot).is_some() || slot.index(material).is_some())
+            {
+                if slot == Slot::Metallic {
+                    separate_metal = true;
+                }
+                if slot == Slot::Roughness {
+                    separate_rough = true;
+                }
                 continue;
             }
-            match best {
-                Some((best_score, _)) if score > best_score => {
-                    second = best_score;
-                    best = Some((score, candidate));
+            let relevant: Vec<(Slot, &Candidate, String)> = classified
+                .iter()
+                .filter(|(candidate_slot, ..)| *candidate_slot == slot)
+                .map(|(slot, candidate, stem)| (*slot, *candidate, stem.clone()))
+                .collect();
+            if relevant.is_empty() {
+                // 这个槽位根本没有候选图：白模常见，不值得报「没匹配到」。
+                continue;
+            }
+            match best_match(&material.name, slot, &relevant) {
+                Best::Unique(candidate) => {
+                    bindings.set(index, &material.name, slot, &candidate.path);
+                    report.matched += 1;
+                    if slot == Slot::Metallic {
+                        separate_metal = true;
+                    }
+                    if slot == Slot::Roughness {
+                        separate_rough = true;
+                    }
                 }
-                Some((best_score, _)) if score == best_score => {
-                    second = score;
-                }
-                None => best = Some((score, candidate)),
-                _ => {}
+                Best::Ambiguous => report.ambiguous.push(format!("{label} / {}", slot.label())),
+                Best::None => report.unmatched.push(format!("{label} / {}", slot.label())),
             }
         }
-        match best {
-            Some((score, candidate)) if score > second => {
-                bindings.set(index, &material.name, &candidate.path);
-                report.matched += 1;
+
+        // 打包 ORM：只在独立金属度与粗糙度都空着时补一张。
+        if !separate_metal
+            && !separate_rough
+            && (overwrite
+                || (bindings.get(index, Slot::MetallicRoughness).is_none()
+                    && material.metallic_roughness_texture.is_none()))
+        {
+            let relevant: Vec<(Slot, &Candidate, String)> = classified
+                .iter()
+                .filter(|(candidate_slot, ..)| *candidate_slot == Slot::MetallicRoughness)
+                .map(|(slot, candidate, stem)| (*slot, *candidate, stem.clone()))
+                .collect();
+            if !relevant.is_empty() {
+                match best_match(&material.name, Slot::MetallicRoughness, &relevant) {
+                    Best::Unique(candidate) => {
+                        bindings.set(index, &material.name, Slot::MetallicRoughness, &candidate.path);
+                        report.matched += 1;
+                    }
+                    Best::Ambiguous => report
+                        .ambiguous
+                        .push(format!("{label} / {}", Slot::MetallicRoughness.label())),
+                    Best::None => report
+                        .unmatched
+                        .push(format!("{label} / {}", Slot::MetallicRoughness.label())),
+                }
             }
-            Some(_) => report
-                .ambiguous
-                .push(if material.name.is_empty() {
-                    format!("#{index}")
-                } else {
-                    material.name.clone()
-                }),
-            None => report
-                .unmatched
-                .push(if material.name.is_empty() {
-                    format!("#{index}")
-                } else {
-                    material.name.clone()
-                }),
         }
     }
     (bindings, report)
+}
+
+enum Best<'a> {
+    Unique(&'a Candidate),
+    Ambiguous,
+    None,
+}
+
+/// 在「已按槽位筛过」的候选里挑与材质名最像的一张；打平算歧义。
+fn best_match<'a>(
+    material_name: &str,
+    _slot: Slot,
+    candidates: &[(Slot, &'a Candidate, String)],
+) -> Best<'a> {
+    let mut best: Option<(u32, &'a Candidate)> = None;
+    let mut second = 0u32;
+    for (_, candidate, stem) in candidates {
+        let score = score(material_name, stem);
+        if score == 0 {
+            continue;
+        }
+        match best {
+            Some((best_score, _)) if score > best_score => {
+                second = best_score;
+                best = Some((score, *candidate));
+            }
+            Some((best_score, _)) if score == best_score => second = score,
+            None => best = Some((score, *candidate)),
+            _ => {}
+        }
+    }
+    match best {
+        Some((score, candidate)) if score > second => Best::Unique(candidate),
+        Some(_) => Best::Ambiguous,
+        None => Best::None,
+    }
+}
+
+fn material_label(material: &AirMaterial, index: usize) -> String {
+    if material.name.trim().is_empty() {
+        format!("#{index}")
+    } else {
+        material.name.clone()
+    }
+}
+
+fn stem_of(candidate: &Candidate) -> String {
+    Path::new(&candidate.path)
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_else(|| candidate.label.clone())
+}
+
+/// 从文件名猜槽位。
+///
+/// 顺序要紧：`normal` 归一化之后含 `orm` 子串，法线必须排在打包 ORM 前面判。
+fn slot_of(stem: &str) -> Slot {
+    let norm = normalize(stem);
+    let words = tokens(stem);
+    if norm.contains("normal") || norm.contains("nrm") || norm.contains("bump") {
+        return Slot::Normal;
+    }
+    if norm.contains("orm") || (norm.contains("metal") && norm.contains("rough")) {
+        return Slot::MetallicRoughness;
+    }
+    if norm.contains("rough") {
+        return Slot::Roughness;
+    }
+    if norm.contains("metal") {
+        return Slot::Metallic;
+    }
+    if norm.contains("occlusion")
+        || norm.contains("ambient")
+        || words.iter().any(|word| word == "ao")
+    {
+        return Slot::Occlusion;
+    }
+    if norm.contains("emiss") || norm.contains("glow") {
+        return Slot::Emissive;
+    }
+    // 认不出来的图当基色：`skin.png` / `body_diffuse_2k.png` 都属于这一类。
+    Slot::BaseColor
 }
 
 // ---------------------------------------------------------------------------
@@ -528,8 +765,7 @@ pub fn ensure_materials(doc: &mut AirDoc) -> bool {
             base_color: [1.0, 1.0, 1.0, 1.0],
             metallic: 0.0,
             roughness: 0.85,
-            base_color_texture: None,
-            double_sided: false,
+            ..Default::default()
         });
         changed = true;
     }
@@ -601,8 +837,9 @@ pub fn apply(
         return report;
     }
     ensure_materials(doc);
-    // 同一张图被多个材质引用时只加一份：贴图是 base64 内嵌的，复制 N 份会让
-    // AIR 体积按 N 倍膨胀，而渲染侧本来就按材质去重。
+    // 同一张图被多个材质 / 多个槽位引用时只加一份：贴图是 base64 内嵌的，复制 N 份
+    // 会让 AIR 体积按 N 倍膨胀，而渲染侧本来就按材质去重。槽位名不同的同图路径
+    // 各留一份，否则面板与引擎看到的「这张图是干嘛的」会错。
     let mut cache: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for binding in bindings.iter() {
         if binding.material >= doc.materials.len() {
@@ -613,20 +850,32 @@ pub fn apply(
             continue;
         }
         let path = resolve_path(base_dir, &binding.texture);
-        let mut index = cache.get(&path).copied();
+        let key = format!("{path}|{}", binding.slot.air_slot());
+        let mut index = cache.get(&key).copied();
         if index.is_none() {
             if let Ok(bytes) = read(&path) {
                 if !bytes.is_empty() {
                     let created = doc.textures.len() as u32;
-                    doc.textures.push(build_texture(created, &binding.texture, bytes));
-                    cache.insert(path, created);
+                    doc.textures
+                        .push(build_texture(created, &binding.texture, binding.slot, bytes));
+                    cache.insert(key, created);
                     index = Some(created);
                 }
             }
         }
         match index {
             Some(index) => {
-                doc.materials[binding.material].base_color_texture = Some(index);
+                binding
+                    .slot
+                    .set_index(&mut doc.materials[binding.material], index);
+                // 自发光贴图要能看见：glTF 的 emissiveFactor 默认是黑的（0,0,0），
+                // 只绑图不抬系数的话贴图会被乘成黑色，用户会以为「贴了没反应」。
+                if binding.slot == Slot::Emissive {
+                    let material = &mut doc.materials[binding.material];
+                    if material.emissive_factor.iter().all(|value| *value <= 0.0) {
+                        material.emissive_factor = [1.0, 1.0, 1.0];
+                    }
+                }
                 report.applied += 1;
             }
             None => report.failed.push(binding.texture.clone()),
@@ -636,7 +885,7 @@ pub fn apply(
     report
 }
 
-fn build_texture(index: u32, source: &str, bytes: Vec<u8>) -> AirTexture {
+fn build_texture(index: u32, source: &str, slot: Slot, bytes: Vec<u8>) -> AirTexture {
     let (width, height, mime) = util::probe_image_size(&bytes)
         .map(|(w, h, mime)| (Some(w), Some(h), mime.to_string()))
         .unwrap_or((None, None, String::new()));
@@ -648,8 +897,8 @@ fn build_texture(index: u32, source: &str, bytes: Vec<u8>) -> AirTexture {
     AirTexture {
         index,
         name,
-        // 槽位名与 glTF 的口径对齐：面板与引擎都按它显示「这张图是干嘛的」。
-        slot: "baseColorTexture".to_string(),
+        // 槽位名与 AIR 的口径对齐：面板与引擎都按它显示「这张图是干嘛的」。
+        slot: slot.air_slot().to_string(),
         mime_type: mime,
         width,
         height,
@@ -676,6 +925,13 @@ mod tests {
         BASE64.decode(PNG_1X1).expect("测试用的 PNG 必须能解码")
     }
 
+    fn candidate(path: &str) -> Candidate {
+        Candidate {
+            label: path.rsplit('/').next().unwrap_or(path).to_string(),
+            path: path.to_string(),
+        }
+    }
+
     fn doc_with_material(name: &str) -> AirDoc {
         let mut doc = AirDoc::new("fbx", "models/white.fbx");
         doc.materials.push(AirMaterial {
@@ -697,27 +953,27 @@ mod tests {
     #[test]
     fn bindings_are_deduped_and_ordered() {
         let mut bindings = Bindings::default();
-        bindings.set(2, "b", "b.png");
-        bindings.set(0, "a", "a.png");
-        bindings.set(2, "b", "b2.png");
+        bindings.set(2, "b", Slot::BaseColor, "b.png");
+        bindings.set(0, "a", Slot::BaseColor, "a.png");
+        bindings.set(2, "b", Slot::BaseColor, "b2.png");
         assert_eq!(bindings.len(), 2);
-        assert_eq!(bindings.get(2), Some("b2.png"));
+        assert_eq!(bindings.get(2, Slot::BaseColor), Some("b2.png"));
         assert_eq!(
             bindings.iter().map(|b| b.material).collect::<Vec<_>>(),
             vec![0, 2]
         );
-        assert!(bindings.clear(2));
-        assert!(!bindings.clear(2));
+        assert!(bindings.clear(2, Slot::BaseColor));
+        assert!(!bindings.clear(2, Slot::BaseColor));
     }
 
     #[test]
     fn sidecar_round_trip_keeps_relative_texture() {
         let mut bindings = Bindings::default();
-        bindings.set(0, "皮肤", "textures/skin.png");
+        bindings.set(0, "皮肤", Slot::BaseColor, "textures/skin.png");
         let text = bindings.to_json("white.fbx");
         let back = Bindings::from_json(&text).expect("读回");
         assert_eq!(back, bindings);
-        assert_eq!(back.get(0), Some("textures/skin.png"));
+        assert_eq!(back.get(0, Slot::BaseColor), Some("textures/skin.png"));
     }
 
     #[test]
@@ -785,9 +1041,9 @@ mod tests {
         ];
         let (bindings, report) = auto_match(&doc, &candidates, false, &Bindings::default());
         assert_eq!(report.matched, 1);
-        assert_eq!(bindings.get(0), Some("/art/skin.png"));
-        assert!(report.ambiguous.contains(&"Hair".to_string()));
-        assert!(report.unmatched.contains(&"Cloth".to_string()));
+        assert_eq!(bindings.get(0, Slot::BaseColor), Some("/art/skin.png"));
+        assert!(report.ambiguous.iter().any(|entry| entry.starts_with("Hair")));
+        assert!(report.unmatched.iter().any(|entry| entry.starts_with("Cloth")));
     }
 
     #[test]
@@ -798,18 +1054,18 @@ mod tests {
             path: "/art/skin.png".to_string(),
         }];
         let mut existing = Bindings::default();
-        existing.set(0, "Skin", "old.png");
+        existing.set(0, "Skin", Slot::BaseColor, "old.png");
         let (kept, _) = auto_match(&doc, &candidates, false, &existing);
-        assert_eq!(kept.get(0), Some("old.png"));
+        assert_eq!(kept.get(0, Slot::BaseColor), Some("old.png"));
         let (replaced, _) = auto_match(&doc, &candidates, true, &existing);
-        assert_eq!(replaced.get(0), Some("/art/skin.png"));
+        assert_eq!(replaced.get(0, Slot::BaseColor), Some("/art/skin.png"));
     }
 
     #[test]
     fn apply_point_material_to_texture_and_marks_stats() {
         let mut doc = doc_with_material("Skin");
         let mut bindings = Bindings::default();
-        bindings.set(0, "Skin", "skin.png");
+        bindings.set(0, "Skin", Slot::BaseColor, "skin.png");
         let mut read = |path: &str| {
             assert_eq!(path, "E:/art/skin.png");
             Ok(png())
@@ -831,7 +1087,7 @@ mod tests {
     fn apply_reports_missing_file_without_touching_material() {
         let mut doc = doc_with_material("Skin");
         let mut bindings = Bindings::default();
-        bindings.set(0, "Skin", "gone.png");
+        bindings.set(0, "Skin", Slot::BaseColor, "gone.png");
         let mut read = |_path: &str| Err("读不到".to_string());
         let report = apply(&mut doc, &bindings, "E:/art", &mut read);
         assert_eq!(report.applied, 0);
@@ -902,10 +1158,127 @@ mod tests {
     }
 
     #[test]
+    fn sidecar_v1_without_slot_reads_as_base_color() {
+        let v1 = r#"{"version":1,"asset":"m.fbx","bindings":[{"material":0,"material_name":"Skin","texture":"skin.png"}]}"#;
+        let bindings = Bindings::from_json(v1).expect("v1 绑定文件必须能读");
+        assert_eq!(bindings.get(0, Slot::BaseColor), Some("skin.png"));
+    }
+
+    #[test]
+    fn slot_keywords_are_recognized() {
+        assert_eq!(slot_of("skin_basecolor"), Slot::BaseColor);
+        assert_eq!(slot_of("skin_albedo"), Slot::BaseColor);
+        assert_eq!(slot_of("skin_normal"), Slot::Normal);
+        assert_eq!(slot_of("skin_nrm"), Slot::Normal);
+        assert_eq!(slot_of("skin_roughness"), Slot::Roughness);
+        assert_eq!(slot_of("skin_metallic"), Slot::Metallic);
+        assert_eq!(slot_of("skin_orm"), Slot::MetallicRoughness);
+        assert_eq!(slot_of("skin_ao"), Slot::Occlusion);
+        assert_eq!(slot_of("skin_occlusion"), Slot::Occlusion);
+        assert_eq!(slot_of("skin_emissive"), Slot::Emissive);
+        // `normal` 里含 `orm` 子串：法线必须优先，别被误判成打包 ORM。
+        assert_ne!(slot_of("normal"), Slot::MetallicRoughness);
+    }
+
+    #[test]
+    fn apply_fills_each_slot_field() {
+        let mut doc = doc_with_material("Skin");
+        let mut bindings = Bindings::default();
+        for (slot, path) in [
+            (Slot::BaseColor, "base.png"),
+            (Slot::Normal, "normal.png"),
+            (Slot::Metallic, "metal.png"),
+            (Slot::Roughness, "rough.png"),
+            (Slot::Occlusion, "ao.png"),
+            (Slot::Emissive, "glow.png"),
+        ] {
+            bindings.set(0, "Skin", slot, path);
+        }
+        let mut read = |_path: &str| Ok(png());
+        let report = apply(&mut doc, &bindings, "E:/art", &mut read);
+        assert_eq!(report.applied, 6);
+        for slot in [
+            Slot::BaseColor,
+            Slot::Normal,
+            Slot::Metallic,
+            Slot::Roughness,
+            Slot::Occlusion,
+            Slot::Emissive,
+        ] {
+            assert!(
+                slot.index(&doc.materials[0]).is_some(),
+                "{} 槽位应指向贴图",
+                slot.label()
+            );
+        }
+        assert_eq!(doc.textures.len(), 6, "槽位不同各留一份贴图元数据");
+        assert_eq!(doc.stats.texture_count, 6);
+    }
+
+    #[test]
+    fn auto_match_fills_pbr_slots_by_keywords() {
+        let doc = doc_with_material("Akita");
+        let candidates = vec![
+            candidate("/art/akita_basecolor.png"),
+            candidate("/art/akita_normal.png"),
+            candidate("/art/akita_roughness.png"),
+            candidate("/art/akita_metallic.png"),
+            candidate("/art/akita_ao.png"),
+            candidate("/art/akita_emissive.png"),
+        ];
+        let (bindings, report) = auto_match(&doc, &candidates, false, &Bindings::default());
+        assert_eq!(report.matched, 6);
+        assert_eq!(
+            bindings.get(0, Slot::BaseColor),
+            Some("/art/akita_basecolor.png")
+        );
+        assert_eq!(bindings.get(0, Slot::Normal), Some("/art/akita_normal.png"));
+        assert_eq!(
+            bindings.get(0, Slot::Roughness),
+            Some("/art/akita_roughness.png")
+        );
+        assert_eq!(
+            bindings.get(0, Slot::Metallic),
+            Some("/art/akita_metallic.png")
+        );
+        assert_eq!(bindings.get(0, Slot::Occlusion), Some("/art/akita_ao.png"));
+        assert_eq!(
+            bindings.get(0, Slot::Emissive),
+            Some("/art/akita_emissive.png")
+        );
+    }
+
+    #[test]
+    fn auto_match_prefers_packed_orm_only_without_separate_maps() {
+        let doc = doc_with_material("Akita");
+        let packed = vec![
+            candidate("/art/akita_basecolor.png"),
+            candidate("/art/akita_orm.png"),
+        ];
+        let (bound, report) = auto_match(&doc, &packed, false, &Bindings::default());
+        assert_eq!(report.matched, 2, "基色 + 打包 ORM");
+        assert_eq!(
+            bound.get(0, Slot::MetallicRoughness),
+            Some("/art/akita_orm.png")
+        );
+        // 有独立粗糙度时不碰打包图。
+        let mixed = vec![
+            candidate("/art/akita_roughness.png"),
+            candidate("/art/akita_orm.png"),
+        ];
+        let (bound, _) = auto_match(&doc, &mixed, false, &Bindings::default());
+        assert_eq!(bound.get(0, Slot::MetallicRoughness), None);
+        assert_eq!(
+            bound.get(0, Slot::Roughness),
+            Some("/art/akita_roughness.png")
+        );
+    }
+
+    #[test]
     fn applied_texture_survives_airb_round_trip() {
         let mut doc = doc_with_material("Skin");
         let mut bindings = Bindings::default();
-        bindings.set(0, "Skin", "skin.png");
+        bindings.set(0, "Skin", Slot::BaseColor, "skin.png");
         let mut read = |_path: &str| Ok(png());
         apply(&mut doc, &bindings, "", &mut read);
 

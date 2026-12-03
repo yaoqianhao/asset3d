@@ -130,7 +130,9 @@ pub fn import(
     // ---- 材质与贴图（全量抽出：即使没有被网格引用，也保留，便于诊断）----
     let mut material_id_to_index: HashMap<u32, u32> = HashMap::with_capacity(scene.materials.len());
     let mut textures: Vec<AirTexture> = Vec::new();
-    let mut texture_slot_of_element: HashMap<u32, u32> = HashMap::new();
+    // 同一张贴图可能同时被「基色」和「法线」槽引用，所以键是 `(元素 id, 槽位)`：
+    // 只按元素 id 去重会让两张用途不同的引用共用一条贴图元数据，槽位名只能写一个。
+    let mut texture_slot_of_element: HashMap<(u32, &'static str), u32> = HashMap::new();
     for (i, material) in scene.materials.iter().enumerate() {
         material_id_to_index.insert(material.element.element_id, i as u32);
         doc.materials.push(extract_material(
@@ -248,7 +250,7 @@ fn extract_material(
     mat: &ufbx::Material,
     index: u32,
     textures: &mut Vec<AirTexture>,
-    slot_of_element: &mut HashMap<u32, u32>,
+    slot_of_element: &mut HashMap<(u32, &'static str), u32>,
     embed_textures: bool,
 ) -> AirMaterial {
     let pbr = &mat.pbr;
@@ -272,29 +274,100 @@ fn extract_material(
     let metallic = map_scalar(&pbr.metalness);
     let roughness = map_scalar(&pbr.roughness);
 
-    let mut base_color_texture = None;
+    // 先按材质属性名把 FBX 的贴图分到槽位上；认不出来的照样留在 `doc.textures`
+    // 里（便于诊断「为什么这张图没被用上」），只是不挂到材质。
+    let mut by_tag: HashMap<&'static str, u32> = HashMap::new();
     for slot in mat.textures.iter() {
         let tex: &ufbx::Texture = &slot.texture;
-        let element_id = tex.element.element_id;
         let slot_name = if slot.material_prop.is_empty() {
             slot.shader_prop.to_string()
         } else {
             slot.material_prop.to_string()
         };
-        let slot_index = match slot_of_element.get(&element_id).copied() {
-            Some(existing) => existing,
-            None => {
-                let index = textures.len() as u32;
-                textures.push(build_texture(index, tex, &slot_name, embed_textures));
-                slot_of_element.insert(element_id, index);
-                index
+        match fbx_slot_tag(&slot_name) {
+            Some(tag) => {
+                let index = index_for_texture(
+                    tex,
+                    tag,
+                    tag,
+                    textures,
+                    slot_of_element,
+                    embed_textures,
+                );
+                by_tag.entry(tag).or_insert(index);
             }
-        };
-        // 只在没选过时按优先级挑 base color，避免后者覆盖前者
-        if base_color_texture.is_none() && is_base_color_slot(&slot_name) {
-            base_color_texture = Some(slot_index);
+            None => {
+                // 未分类的贴图仍收进 textures：`inspect_asset` 要能看到「文件里有
+                // 这么一张图，但它没挂到任何已知槽位」。
+                index_for_texture(
+                    tex,
+                    "other",
+                    &slot_name,
+                    textures,
+                    slot_of_element,
+                    embed_textures,
+                );
+            }
         }
     }
+
+    // ufbx 的强类型贴图槽比属性名可靠：属性名各导出器写法不一，`pbr.*` / `fbx.*`
+    // 已经由 ufbx 归一过。这里只补「按名字没认出来」的槽。
+    let mut typed = |map: &ufbx::MaterialMap, tag: &'static str| -> Option<u32> {
+        let texture = map.texture.as_ref()?;
+        if !map.texture_enabled {
+            return None;
+        }
+        Some(index_for_texture(
+            &**texture,
+            tag,
+            tag,
+            textures,
+            slot_of_element,
+            embed_textures,
+        ))
+    };
+    let base_color_texture = by_tag
+        .get(crate::air::slot::BASE_COLOR)
+        .copied()
+        .or_else(|| typed(&pbr.base_color, crate::air::slot::BASE_COLOR))
+        .or_else(|| typed(&pbr.base_factor, crate::air::slot::BASE_COLOR));
+    let normal_texture = by_tag
+        .get(crate::air::slot::NORMAL)
+        .copied()
+        .or_else(|| typed(&mat.fbx.normal_map, crate::air::slot::NORMAL))
+        .or_else(|| typed(&mat.fbx.bump, crate::air::slot::NORMAL));
+    let metallic_texture = by_tag
+        .get(crate::air::slot::METALLIC)
+        .copied()
+        .or_else(|| typed(&pbr.metalness, crate::air::slot::METALLIC));
+    let roughness_texture = by_tag
+        .get(crate::air::slot::ROUGHNESS)
+        .copied()
+        .or_else(|| typed(&pbr.roughness, crate::air::slot::ROUGHNESS));
+    let occlusion_texture = by_tag
+        .get(crate::air::slot::OCCLUSION)
+        .copied()
+        .or_else(|| typed(&mat.fbx.ambient_color, crate::air::slot::OCCLUSION));
+    let emissive_texture = by_tag
+        .get(crate::air::slot::EMISSIVE)
+        .copied()
+        .or_else(|| typed(&mat.fbx.emission_color, crate::air::slot::EMISSIVE))
+        .or_else(|| typed(&mat.fbx.emission_factor, crate::air::slot::EMISSIVE));
+
+    // 自发光颜色：FBX 的 EmissionColor 是线性 RGB，直接搬。
+    let emissive_factor = if mat.fbx.emission_color.has_value {
+        let value = mat.fbx.emission_color.value_vec4;
+        [value.x as f32, value.y as f32, value.z as f32]
+    } else {
+        [0.0, 0.0, 0.0]
+    };
+    // 凹凸强度：FBX 用 BumpFactor，缺省 1。
+    let normal_scale = if mat.fbx.bump_factor.has_value {
+        mat.fbx.bump_factor.value_vec4.x as f32
+    } else {
+        1.0
+    };
 
     AirMaterial {
         index,
@@ -303,8 +376,62 @@ fn extract_material(
         metallic: metallic.clamp(0.0, 1.0),
         roughness: roughness.clamp(0.0, 1.0),
         base_color_texture,
+        normal_texture,
+        metallic_texture,
+        roughness_texture,
+        occlusion_texture,
+        emissive_texture,
+        emissive_factor,
+        normal_scale,
+        occlusion_strength: 1.0,
+        metallic_roughness_texture: None,
         double_sided: default_double_sided(mat),
     }
+}
+
+/// 找 / 建一条贴图元数据。键是 `(元素 id, 槽位)`：同一张图被不同槽位引用时
+/// 各留一条，槽位名才不会张冠李戴。
+fn index_for_texture(
+    tex: &ufbx::Texture,
+    tag: &'static str,
+    slot_label: &str,
+    textures: &mut Vec<AirTexture>,
+    slot_of_element: &mut HashMap<(u32, &'static str), u32>,
+    embed_textures: bool,
+) -> u32 {
+    let key = (tex.element.element_id, tag);
+    if let Some(&index) = slot_of_element.get(&key) {
+        return index;
+    }
+    let index = textures.len() as u32;
+    textures.push(build_texture(index, tex, slot_label, embed_textures));
+    slot_of_element.insert(key, index);
+    index
+}
+
+/// FBX 材质属性名 → AIR 槽位。各导出器的写法不统一（`NormalMap` / `Bump` /
+/// `Metalness` / `Roughness` / `AmbientColor` / `EmissiveColor`），所以用包含匹配。
+fn fbx_slot_tag(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("normal") || lower.contains("bump") {
+        return Some(crate::air::slot::NORMAL);
+    }
+    if lower.contains("rough") {
+        return Some(crate::air::slot::ROUGHNESS);
+    }
+    if lower.contains("metal") {
+        return Some(crate::air::slot::METALLIC);
+    }
+    if lower.contains("ambient") || lower.contains("occlusion") || lower.ends_with("ao") {
+        return Some(crate::air::slot::OCCLUSION);
+    }
+    if lower.contains("emiss") {
+        return Some(crate::air::slot::EMISSIVE);
+    }
+    if is_base_color_slot(name) {
+        return Some(crate::air::slot::BASE_COLOR);
+    }
+    None
 }
 
 /// FBX 没有统一的「双面」开关，但 ufbx 会把各导出器的写法归一到 features 上。

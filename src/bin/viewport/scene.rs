@@ -65,11 +65,26 @@ pub struct TexImage {
 
 /// 一份材质。`key` 用于渲染侧给 bind group 去重（同一材质被多个 mesh 引用时，
 /// 不该把同一张 4K 贴图重复上传 N 次）。
+///
+/// PBR 的五个可选贴图各自独立：法线、打包 ORM（G 粗糙度 / B 金属度 / R 遮蔽）、
+/// 独立金属度、独立粗糙度、遮蔽、自发光。独立通道优先于打包通道——用户在面板上
+/// 单独挑的图不能被一张旧的打包图盖掉。
 pub struct Material {
     pub key: usize,
     pub name: String,
     pub base_color: [f32; 4],
     pub texture: Option<Arc<TexImage>>,
+    pub normal: Option<Arc<TexImage>>,
+    pub normal_scale: f32,
+    pub metallic_roughness: Option<Arc<TexImage>>,
+    pub metallic_texture: Option<Arc<TexImage>>,
+    pub roughness_texture: Option<Arc<TexImage>>,
+    pub occlusion: Option<Arc<TexImage>>,
+    pub occlusion_strength: f32,
+    pub emissive_texture: Option<Arc<TexImage>>,
+    pub emissive: [f32; 3],
+    pub metallic: f32,
+    pub roughness: f32,
 }
 
 /// 一段同材质的索引区间。`index_start` 是**全局索引缓冲**里的偏移，不是 mesh 内偏移。
@@ -87,6 +102,17 @@ impl Material {
             name: String::new(),
             base_color: [0.62, 0.68, 0.78, 1.0],
             texture: None,
+            normal: None,
+            normal_scale: 1.0,
+            metallic_roughness: None,
+            metallic_texture: None,
+            roughness_texture: None,
+            occlusion: None,
+            occlusion_strength: 1.0,
+            emissive_texture: None,
+            emissive: [0.0, 0.0, 0.0],
+            metallic: 0.0,
+            roughness: 0.85,
         }
     }
 }
@@ -738,7 +764,7 @@ pub fn advance_playhead(time: f32, dt: f32, duration: f32, looping: bool) -> (f3
     }
 }
 
-/// 把 AIR 的材质段翻译成渲染侧材质：baseColor + 解码后的 baseColor 贴图。
+/// 把 AIR 的材质段翻译成渲染侧材质：baseColor + 五个可选 PBR 贴图。
 ///
 /// 失败一律降级为兜底材质并记一条 `notes`：贴图坏了不至于让人看不到模型。
 fn material_of(
@@ -755,14 +781,57 @@ fn material_of(
     let Some(material) = doc.materials.get(index as usize) else {
         return Material::fallback(usize::MAX);
     };
-    let texture = material
-        .base_color_texture
-        .and_then(|texture_index| texture_image(doc, dir, texture_index, cache, notes, decoded));
+    // 六个槽位共用同一份解码缓存：同一张图被多个槽位引用时只解一次。
+    let mut load = |slot: Option<u32>| -> Option<Arc<TexImage>> {
+        slot.and_then(|texture_index| texture_image(doc, dir, texture_index, cache, notes, decoded))
+    };
+    let texture = load(material.base_color_texture);
+    let normal = load(material.normal_texture);
+    let metallic_roughness = load(material.metallic_roughness_texture);
+    let metallic_texture = load(material.metallic_texture);
+    let roughness_texture = load(material.roughness_texture);
+    let occlusion = load(material.occlusion_texture);
+    let emissive_texture = load(material.emissive_texture);
+
+    // 强度与系数一律收口到合法区间：坏数据不该让整块面变黑或爆白。
+    let scale = |value: f32| {
+        if value.is_finite() {
+            value.clamp(0.0, 4.0)
+        } else {
+            1.0
+        }
+    };
+    let factor = |value: f32, fallback: f32| {
+        if value.is_finite() {
+            value.clamp(0.0, 1.0)
+        } else {
+            fallback
+        }
+    };
+    let emissive = material.emissive_factor.map(|value| {
+        if value.is_finite() {
+            value.max(0.0)
+        } else {
+            0.0
+        }
+    });
+
     Material {
         key: index as usize,
         name: material.name.clone(),
         base_color: normalize_base_color(material),
         texture,
+        normal,
+        normal_scale: scale(material.normal_scale),
+        metallic_roughness,
+        metallic_texture,
+        roughness_texture,
+        occlusion,
+        occlusion_strength: factor(material.occlusion_strength, 1.0),
+        emissive_texture,
+        emissive,
+        metallic: factor(material.metallic, 0.0),
+        roughness: factor(material.roughness, 0.85),
     }
 }
 

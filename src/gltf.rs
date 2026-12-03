@@ -998,7 +998,36 @@ fn mat3_from_quat(q: [f32; 4]) -> [[f32; 3]; 3] {
 // 材质 / 蒙皮 / 动画
 // ---------------------------------------------------------------------------
 
-/// 占位：材质构建不需要改 textures 表（贴图已按 image 建好），保留签名便于扩展。
+/// 把 glTF 的 `{ "index": N }` 贴图引用解析成 AIR 的贴图下标。
+///
+/// 两层间接：`textures[N].source` 指向 images[]，AIR 的 `doc.textures` 是按 image
+/// 建的，`texture_of_image` 就是这条映射。缺任一环都按「没有这张贴图」处理。
+fn resolve_texture(
+    g: &Gltf<'_>,
+    texture_json: Option<&Value>,
+    texture_of_image: &HashMap<u32, u32>,
+) -> Option<u32> {
+    let texture_index = texture_json?.get("index")?.as_u64()?;
+    let texture = g.array("textures").get(texture_index as usize)?;
+    let image_index = texture.get("source")?.as_u64()?;
+    texture_of_image.get(&(image_index as u32)).copied()
+}
+
+fn factor3(material: &Value, key: &str) -> [f32; 3] {
+    material
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|array| {
+            let mut out = [0.0f32; 3];
+            for (index, item) in array.iter().take(3).enumerate() {
+                out[index] = item.as_f64().unwrap_or(0.0) as f32;
+            }
+            out
+        })
+        .unwrap_or([0.0, 0.0, 0.0])
+}
+
+/// 材质：基色 + PBR 通道（法线 / 打包 ORM / 自发光）与各自的强度。
 fn build_material(
     g: &Gltf<'_>,
     material: &Value,
@@ -1027,15 +1056,32 @@ fn build_material(
         .and_then(Value::as_f64)
         .unwrap_or(1.0) as f32;
 
-    // baseColorTexture 的 index 指向 textures[]，textures[].source 才指向 images[]
-    let base_color_texture = pbr
-        .and_then(|p| p.get("baseColorTexture"))
-        .and_then(|t| t.get("index"))
-        .and_then(Value::as_u64)
-        .and_then(|texture_index| g.array("textures").get(texture_index as usize))
-        .and_then(|texture| texture.get("source"))
-        .and_then(Value::as_u64)
-        .and_then(|image_index| texture_of_image.get(&(image_index as u32)).copied());
+    let base_color_texture = resolve_texture(
+        g,
+        pbr.and_then(|p| p.get("baseColorTexture")),
+        texture_of_image,
+    );
+    let metallic_roughness_texture = resolve_texture(
+        g,
+        pbr.and_then(|p| p.get("metallicRoughnessTexture")),
+        texture_of_image,
+    );
+    let normal_texture = resolve_texture(g, material.get("normalTexture"), texture_of_image);
+    let occlusion_texture = resolve_texture(g, material.get("occlusionTexture"), texture_of_image);
+    let emissive_texture = resolve_texture(g, material.get("emissiveTexture"), texture_of_image);
+
+    // 贴图强度：glTF 的 normalTexture.scale / occlusionTexture.strength，缺省 1.0。
+    let normal_scale = material
+        .get("normalTexture")
+        .and_then(|t| t.get("scale"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0) as f32;
+    let occlusion_strength = material
+        .get("occlusionTexture")
+        .and_then(|t| t.get("strength"))
+        .and_then(Value::as_f64)
+        .unwrap_or(1.0) as f32;
+    let emissive_factor = factor3(material, "emissiveFactor");
 
     let name = material
         .get("name")
@@ -1049,14 +1095,37 @@ fn build_material(
         metallic: metallic.clamp(0.0, 1.0),
         roughness: roughness.clamp(0.0, 1.0),
         base_color_texture,
+        normal_texture,
+        metallic_roughness_texture,
+        occlusion_texture,
+        emissive_texture,
+        emissive_factor,
+        normal_scale,
+        occlusion_strength,
         double_sided: material
             .get("doubleSided")
             .and_then(Value::as_bool)
             .unwrap_or(false),
+        ..Default::default()
     };
-    for texture in textures.iter_mut() {
-        if Some(texture.index) == base_color_texture && texture.slot.is_empty() {
-            texture.slot = "baseColorTexture".to_string();
+    // 给每张被引用的贴图补一个槽位名：面板与引擎按它显示「这张图是干嘛的」。
+    for (slot, texture_index) in [
+        (crate::air::slot::BASE_COLOR, base_color_texture),
+        (
+            crate::air::slot::METALLIC_ROUGHNESS,
+            metallic_roughness_texture,
+        ),
+        (crate::air::slot::NORMAL, normal_texture),
+        (crate::air::slot::OCCLUSION, occlusion_texture),
+        (crate::air::slot::EMISSIVE, emissive_texture),
+    ] {
+        let Some(texture_index) = texture_index else {
+            continue;
+        };
+        if let Some(texture) = textures.iter_mut().find(|t| t.index == texture_index) {
+            if texture.slot.is_empty() {
+                texture.slot = slot.to_string();
+            }
         }
     }
     material_out

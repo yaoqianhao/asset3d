@@ -508,6 +508,7 @@ fn main() {
         tex_open: false,
         tex_scroll: 0,
         tex_selected: None,
+        tex_rows: Vec::new(),
         tex_note: String::new(),
         status: String::new(),
         status_bad: false,
@@ -638,6 +639,9 @@ struct ViewportApp {
     tex_scroll: usize,
     /// 当前选中的材质：拖一张图片进窗口时套给它。
     tex_selected: Option<usize>,
+    /// 面板行 → `(材质下标, 槽位)`。行的顺序由 `texture_rows` 决定，绘制、命中与
+    /// 拖放共用这一份映射，避免「面板第 8 行」在不同地方各算一遍。
+    tex_rows: Vec<(usize, texmap::Slot)>,
     /// 面板底部的一行结果（自动匹配结果 / 读不到的贴图）。
     tex_note: String,
     /// 状态条文字。导出结果、载入失败都写这里——视口没有别的输出窗口。
@@ -828,6 +832,7 @@ impl ViewportApp {
         self.doc_dir = PathBuf::new();
         self.bindings = texmap::Bindings::default();
         self.tex_selected = None;
+        self.tex_rows.clear();
         self.tex_scroll = 0;
         self.tex_note.clear();
         self.status.clear();
@@ -1419,8 +1424,8 @@ impl ViewportApp {
         );
     }
 
-    /// 给一个材质套上图片。路径按「相对资产目录」存，整个工作区搬走也不会丢。
-    fn assign_texture(&mut self, material: usize, path: &Path) {
+    /// 给一个材质的某个槽位套上图片。路径按「相对资产目录」存，整个工作区搬走也不会丢。
+    fn assign_texture(&mut self, material: usize, slot: texmap::Slot, path: &Path) {
         let Some(doc) = self.doc.as_ref() else {
             self.set_status("先导入一个白模，再配贴图", true);
             return;
@@ -1436,13 +1441,18 @@ impl ViewportApp {
         let has_uv = texmap::has_uv(doc, material);
         let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
         let texture = texmap::relativize(&self.doc_dir, path);
-        self.bindings.set(material, &name, texture);
-        self.tex_selected = Some(material);
+        self.bindings.set(material, &name, slot, texture);
+        // 选中行跟着走：连续给同一材质的不同槽位贴图时不用重新点。
+        self.tex_selected = self
+            .tex_rows
+            .iter()
+            .position(|(row_material, row_slot)| *row_material == material && *row_slot == slot);
         self.tex_note = format!("已套用 {}", file_name_of(path));
         self.save_bindings();
         self.rebuild_scene(false);
         let mut text = format!(
-            "贴图：{} → 材质「{}」（{}）",
+            "{}：{} → 材质「{}」（{}）",
+            slot.label(),
             file_name_of(path),
             name,
             util::format_bytes(bytes)
@@ -1453,8 +1463,11 @@ impl ViewportApp {
         self.set_status(text, !has_uv);
     }
 
-    /// 弹对话框给某个材质选图。
-    fn pick_texture(&mut self, material: usize) {
+    /// 弹对话框给某一行的槽位选图。
+    fn pick_texture(&mut self, row: usize) {
+        let Some((material, slot)) = self.tex_rows.get(row).copied() else {
+            return;
+        };
         let owner = hwnd_of_opt(self.window.as_deref());
         let initial = if self.doc_dir.as_os_str().is_empty() {
             self.dialog_root()
@@ -1465,18 +1478,21 @@ impl ViewportApp {
         else {
             return;
         };
-        self.assign_texture(material, &path);
+        self.assign_texture(material, slot, &path);
     }
 
-    /// 清掉某个材质的绑定。素材自带的贴图会随之回退（不是删源文件）。
-    fn clear_texture(&mut self, material: usize) {
-        if !self.bindings.clear(material) {
+    /// 清掉某一行的绑定。素材自带的贴图会随之回退（不是删源文件）。
+    fn clear_texture(&mut self, row: usize) {
+        let Some((material, slot)) = self.tex_rows.get(row).copied() else {
+            return;
+        };
+        if !self.bindings.clear(material, slot) {
             return;
         }
-        self.tex_note = "已清除该材质的绑定".to_string();
+        self.tex_note = format!("已清除「{}」的{}绑定", material, slot.label());
         self.save_bindings();
         self.rebuild_scene(false);
-        self.set_status("已清除贴图绑定", false);
+        self.set_status(format!("已清除{}绑定", slot.label()), false);
     }
 
     /// 按文件名把目录里的贴图自动匹配到材质（已绑定的不动）。
@@ -1530,34 +1546,36 @@ impl ViewportApp {
         }
     }
 
-    /// 面板里的材质行：`(材质名, 贴图状态)`。
-    fn texture_rows(&self) -> Vec<(String, String)> {
+    /// 面板里的行：每个材质 × 每个槽位一行。返回 `(显示文本, 行 → (材质, 槽位))`。
+    fn texture_rows(&self) -> (Vec<(String, String)>, Vec<(usize, texmap::Slot)>) {
         let Some(doc) = &self.doc else {
-            return Vec::new();
+            return (Vec::new(), Vec::new());
         };
-        doc.materials
-            .iter()
-            .enumerate()
-            .map(|(index, material)| {
-                let name = if material.name.trim().is_empty() {
-                    format!("#{index}")
-                } else {
-                    material.name.clone()
-                };
-                let status = match self.bindings.get(index) {
+        let mut rows: Vec<(String, String)> = Vec::new();
+        let mut ids: Vec<(usize, texmap::Slot)> = Vec::new();
+        for (index, material) in doc.materials.iter().enumerate() {
+            let name = if material.name.trim().is_empty() {
+                format!("#{index}")
+            } else {
+                material.name.clone()
+            };
+            for slot in texmap::Slot::ALL {
+                let status = match self.bindings.get(index, slot) {
                     Some(texture) => format!("✓ {}", file_name_of(Path::new(texture))),
-                    None => match material.base_color_texture {
-                        Some(slot) => doc
+                    None => match slot.index(material) {
+                        Some(texture_index) => doc
                             .textures
-                            .get(slot as usize)
+                            .get(texture_index as usize)
                             .map(|texture| format!("内置 {}", texture.name))
-                            .unwrap_or_else(|| "内置贴图".to_string()),
-                        None => "未贴图".to_string(),
+                            .unwrap_or_else(|| "内置".to_string()),
+                        None => "—".to_string(),
                     },
                 };
-                (name, status)
-            })
-            .collect()
+                rows.push((name.clone(), format!("{}  {}", slot.label(), status)));
+                ids.push((index, slot));
+            }
+        }
+        (rows, ids)
     }
 
     /// 贴图面板底部那一行：优先显示最近一次操作的结果。
@@ -1575,17 +1593,25 @@ impl ViewportApp {
         }
     }
 
-    /// 拖进来的文件：图片 → 套到选中（或第一个还没贴图的）材质；其它 → 当资产打开。
+    /// 拖进来的文件：图片 → 套到选中行（或第一个还空着的槽位）；其它 → 当资产打开。
     fn handle_dropped_file(&mut self, path: &Path) {
         if self.doc.is_some() && texmap::is_image_name(&path.to_string_lossy()) {
-            let material_count = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
-            let target = self
-                .tex_selected
-                .filter(|index| *index < material_count)
-                .or_else(|| (0..material_count).find(|index| self.bindings.get(*index).is_none()));
+            let (_, rows) = self.texture_rows();
+            let selected = self.tex_selected.and_then(|row| rows.get(row).copied());
+            let target = selected.or_else(|| {
+                rows.iter().copied().find(|(material, slot)| {
+                    self.bindings.get(*material, *slot).is_none()
+                        && self
+                            .doc
+                            .as_ref()
+                            .and_then(|doc| doc.materials.get(*material))
+                            .map(|material| slot.index(material).is_none())
+                            .unwrap_or(false)
+                })
+            });
             match target {
-                Some(material) => self.assign_texture(material, path),
-                None => self.set_status("这份资产没有可绑定的材质", true),
+                Some((material, slot)) => self.assign_texture(material, slot, path),
+                None => self.set_status("所有槽位都已有贴图：先点一行再拖入即可替换", false),
             }
             return;
         }
@@ -1597,7 +1623,7 @@ impl ViewportApp {
 
     /// 贴图面板滚动。与目录面板一样：滚到头就停住。
     fn scroll_textures(&mut self, delta: isize) {
-        let total = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
+        let total = self.texture_rows().0.len();
         let visible = self
             .layout
             .as_ref()
@@ -1890,7 +1916,9 @@ impl ViewportApp {
                     .map(|layout| layout.tex_rows.len())
                     .unwrap_or(0);
                 let materials = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
-                let ok = self.tex_open && rows > 0 && rows == materials;
+                // 面板是「材质 × 槽位」：一个材质 7 行。
+                let expected = materials * texmap::Slot::ALL.len();
+                let ok = self.tex_open && rows > 0 && rows == expected;
                 if !ok {
                     if let Some(selftest) = self.selftest.as_mut() {
                         selftest.failed = true;
@@ -2237,6 +2265,7 @@ impl ViewportApp {
         // `self` 存布局。
         let tex_rows = self.texture_rows();
         let tex_footer = self.texture_footer();
+        let (tex_labels, tex_ids) = tex_rows;
         let input = ui::LayoutInput {
             width,
             height,
@@ -2256,7 +2285,7 @@ impl ViewportApp {
                 open: self.tex_open,
                 selected: self.tex_selected,
                 scroll: self.tex_scroll,
-                rows: &tex_rows,
+                rows: &tex_labels,
                 footer: &tex_footer,
             },
             popup: self.popup_open,
@@ -2270,6 +2299,9 @@ impl ViewportApp {
         let bitmap = ui::render(&input, &layout);
         // 位图画完就解掉对 `self` 字段的借用，才能把新布局写回去。
         drop(input);
+        // 行的含义（材质 + 槽位）与这一帧画出去的行**同序同长**：点击与拖放都按
+        // 行下标回查它，所以必须和布局一起更新。
+        self.tex_rows = tex_ids;
         self.layout = Some(layout);
         if let (Some((bitmap_w, bitmap_h, rgba)), Some(gfx)) = (bitmap, self.gfx.as_mut()) {
             gfx.set_ui_bitmap(bitmap_w, bitmap_h, &rgba);
