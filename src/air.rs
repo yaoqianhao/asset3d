@@ -691,7 +691,7 @@ impl AirDoc {
         for (ti, texture) in self.textures.iter().enumerate() {
             if texture.width.is_none() && !texture.bytes.eq(&0) {
                 issues.push(format!(
-                    "贴图 #{} `{}` 未能解出尺寸（{}），可能不是 PNG/JPEG 或已损坏",
+                    "贴图 #{} `{}` 未能解出尺寸（{}），可能不是 PNG / JPEG / TIFF 或已损坏",
                     ti, texture.name, texture.mime_type
                 ));
             }

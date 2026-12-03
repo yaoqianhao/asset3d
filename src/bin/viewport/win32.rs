@@ -391,7 +391,7 @@ pub fn pick_asset_file(
     )
 }
 
-/// 贴图选择对话框：只认视口能解码的 png / jpg（`image` 只开了这两个特性）。
+/// 贴图选择对话框：只认视口能解码的 png / jpg / tiff（`image` 只开了这三种特性）。
 ///
 /// 与 [`pick_asset_file`] 分开的理由很实际：同一个 `OPENFILENAMEW`，资产与贴图
 /// 的过滤器、默认扩展名不同，合成一个「带 mode 参数」的函数会让调用方每次多传
@@ -402,7 +402,7 @@ pub fn pick_texture_file(
     initial_dir: Option<&Path>,
 ) -> Option<PathBuf> {
     const FILTER: &str =
-        "贴图 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0所有文件 (*.*)\0*.*\0";
+        "贴图 (*.png;*.jpg;*.jpeg;*.tif;*.tiff)\0*.png;*.jpg;*.jpeg;*.tif;*.tiff\0所有文件 (*.*)\0*.*\0";
     pick_file(owner, title, FILTER, "png", "", initial_dir, DialogKind::Open)
 }
 

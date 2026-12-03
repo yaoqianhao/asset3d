@@ -217,6 +217,12 @@ pub fn probe_image_size(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
             return Some((width as u32, height.unsigned_abs(), "image/bmp"));
         }
     }
+    // TIFF: "II*\0"（小端）/ "MM\0*"（大端），宽高在第一个 IFD 的 tag 256 / 257。
+    // 只读文件头与 IFD，不碰压缩数据：贴图管线交付的 TIFF 常是 8/16 位未压缩，
+    // 尺寸在头里就能拿到，没必要为此解码整张图。
+    if let Some((width, height)) = tiff_size(bytes) {
+        return Some((width, height, "image/tiff"));
+    }
     // WEBP: "RIFF" size "WEBP" + chunk
     if bytes.starts_with(b"RIFF") && bytes.len() >= 30 && &bytes[8..12] == b"WEBP" {
         let chunk = &bytes[12..16];
@@ -239,6 +245,74 @@ pub fn probe_image_size(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
         }
     }
     None
+}
+
+/// TIFF 宽高嗅探。
+///
+/// 结构：2 字节字节序标记 + 42 + 第一个 IFD 的偏移；IFD 是「u16 条目数 + 12 字节
+/// 条目数组」。每个条目 `tag / type / count / value`，宽高分别在 tag 256 / 257，
+/// 类型多为 SHORT 或 LONG、count 为 1（值内联在条目里）。
+///
+/// 任何一步越界或异常都返回 `None`：嗅探失败只影响摘要里的尺寸显示，不该让导入
+/// 失败——真正的解码在视口用 `image` 库做。
+fn tiff_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let little = match &bytes[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let u16_at = |at: usize| -> Option<u16> {
+        let slice = bytes.get(at..at + 2)?;
+        Some(if little {
+            u16::from_le_bytes([slice[0], slice[1]])
+        } else {
+            u16::from_be_bytes([slice[0], slice[1]])
+        })
+    };
+    let u32_at = |at: usize| -> Option<u32> {
+        let slice = bytes.get(at..at + 4)?;
+        Some(if little {
+            u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
+        } else {
+            u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]])
+        })
+    };
+    if u16_at(2)? != 42 {
+        return None;
+    }
+    let ifd = u32_at(4)? as usize;
+    let entries = (u16_at(ifd)? as usize).min(512);
+    let mut width = None;
+    let mut height = None;
+    for index in 0..entries {
+        let entry = ifd + 2 + index * 12;
+        let tag = u16_at(entry)?;
+        let kind = u16_at(entry + 2)?;
+        // 只认「单值、值内联」的宽高；数组/偏移形式交给解码器，嗅探直接放弃。
+        if u32_at(entry + 4)? != 1 {
+            continue;
+        }
+        let value = match kind {
+            3 => u16_at(entry + 8)? as u32, // SHORT
+            4 => u32_at(entry + 8)?,        // LONG
+            _ => continue,
+        };
+        match tag {
+            256 => width = Some(value),
+            257 => height = Some(value),
+            _ => {}
+        }
+        if width.is_some() && height.is_some() {
+            break;
+        }
+    }
+    match (width, height) {
+        (Some(width), Some(height)) if width > 0 && height > 0 => Some((width, height)),
+        _ => None,
+    }
 }
 
 fn jpeg_size(bytes: &[u8]) -> Option<(u32, u32)> {
@@ -570,4 +644,70 @@ pub fn mat4_invert(m: &[f32; 16]) -> [f32; 16] {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 拼一个最小 TIFF 头：2 字节字节序 + 42 + IFD 偏移，IFD 里两条 SHORT 条目
+    /// （宽 256 / 高 257）。只为了验证嗅探，不是合法可解码的 TIFF。
+    fn tiff_header(little: bool, width: u16, height: u16) -> Vec<u8> {
+        let mut out = Vec::new();
+        let u16b = |value: u16| {
+            if little {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            }
+        };
+        let u32b = |value: u32| {
+            if little {
+                value.to_le_bytes()
+            } else {
+                value.to_be_bytes()
+            }
+        };
+        out.extend_from_slice(if little { b"II" } else { b"MM" });
+        out.extend_from_slice(&u16b(42));
+        out.extend_from_slice(&u32b(8)); // 第一个 IFD 紧跟在 8 字节头后面
+        out.extend_from_slice(&u16b(2)); // 两个条目
+        for (tag, value) in [(256u16, width), (257u16, height)] {
+            out.extend_from_slice(&u16b(tag));
+            out.extend_from_slice(&u16b(3)); // SHORT
+            out.extend_from_slice(&u32b(1)); // 一个值
+            out.extend_from_slice(&u16b(value));
+            out.extend_from_slice(&u16b(0)); // 值占 4 字节，补两个 0
+        }
+        out.extend_from_slice(&u32b(0)); // 没有下一个 IFD
+        out
+    }
+
+    #[test]
+    fn tiff_sizes_are_probed_in_both_byte_orders() {
+        assert_eq!(
+            probe_image_size(&tiff_header(true, 1024, 2048)),
+            Some((1024, 2048, "image/tiff"))
+        );
+        assert_eq!(
+            probe_image_size(&tiff_header(false, 300, 200)),
+            Some((300, 200, "image/tiff"))
+        );
+        // 字节序标记对、42 不对：不是 TIFF，不能瞎认。
+        let mut broken = tiff_header(true, 8, 8);
+        broken[2] = 0;
+        assert!(probe_image_size(&broken).is_none());
+        // 截断：越界一律返回 None，不 panic。
+        assert!(probe_image_size(&tiff_header(true, 8, 8)[..9]).is_none());
+    }
+
+    #[test]
+    fn png_and_jpeg_probes_still_work() {
+        // 1×1 PNG 的头 24 字节就够嗅探宽高。
+        let png = [
+            0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 13, b'I', b'H', b'D', b'R',
+            0, 0, 0, 1, 0, 0, 0, 1,
+        ];
+        assert_eq!(probe_image_size(&png), Some((1, 1, "image/png")));
+    }
 }

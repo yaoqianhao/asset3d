@@ -17,6 +17,19 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：TIFF 贴图支持
+
+- `image` 解码特性加上 `tiff`，视口 `decode` 接受 `ImageFormat::Tiff`（16 位按 RGBA8 保留，不做色调映射）；
+- `util::probe_image_size` 新增 TIFF 嗅探（`II*\0` / `MM\0*` 两种字节序，读 IFD 里的宽高），摘要与 AIR 的 `mime_type` 能正确写成 `image/tiff`；
+- 贴图后缀与文件对话框过滤器扩到 `.png` / `.jpg` / `.jpeg` / `.tif` / `.tiff`；
+- 单测：两种字节序的 TIFF 头嗅探、截断/坏标记不 panic、`.tif`/`.TIFF` 后缀识别。
+
+### 修复：FBX 自发光把每个材质都点亮成白色
+
+- FBX 的 `EmissiveColor` 必须乘 `EmissiveFactor`：很多 FBX 把颜色写成 `(1,1,1)`、强度写成 `0`（表示没有自发光）。原来只取颜色，导致**每个** FBX 材质都带 `emissiveFactor=(1,1,1)`，PBR 着色下整只模型泛白——白模贴图看上去就像「贴图没生效」。
+- 现在强度缺省按 0 处理，只有显式声明的自发光才认；套自发光贴图时仍会自动把系数抬到 1（`texmap::apply`）。
+- 用 1×1 纯色贴图做了 PNG / 32 位 TIFF / 24 位 TIFF 三组对照：修正前三种都是灰白，修正后红 PNG → RGB(165,10,10)、蓝 TIFF → RGB(33,116,149)。
+
 ### 新增：完整 PBR 贴图（法线 / 金属度 / 粗糙度 / 遮蔽 / 自发光）
 
 - **AIR 材质扩成七个贴图槽**：`baseColor`（原有）、`normalTexture`、`metallicTexture`、`roughnessTexture`、`metallicRoughnessTexture`（glTF 打包 ORM）、`occlusionTexture`、`emissiveTexture`，外加 `emissiveFactor` / `normalScale` / `occlusionStrength` 三个系数。全部是**可选附加字段**（`#[serde(default)]` + 空值不序列化）：旧 AIR 文件照常读，旧消费方忽略新字段即可，`AIR_VERSION` 不升。

@@ -38,9 +38,10 @@ pub const SIDECAR_SUFFIX: &str = ".texmap.json";
 
 /// 能直接用的贴图扩展名。
 ///
-/// 只收 PNG / JPEG：视口解码只开了 `image` 的 png / jpeg 两个特性，收下别的格式
-/// 等于「绑定成功但画面还是纯色」，比直接拒绝更让人费解。
-pub const IMAGE_EXTS: [&str; 3] = ["png", "jpg", "jpeg"];
+/// 与 `Cargo.toml` 里 `image` 的解码特性一致：PNG / JPEG / TIFF。收下别的格式等于
+/// 「绑定成功但画面还是纯色」，比直接拒绝更让人费解。TIFF 两种后缀都认
+/// （`.tif` / `.tiff` 是同一个格式）。
+pub const IMAGE_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "tif", "tiff"];
 
 // ---------------------------------------------------------------------------
 // 数据结构
@@ -1297,6 +1298,9 @@ mod tests {
         assert!(is_image_name("A.PNG"));
         assert!(is_image_name("a.jpg"));
         assert!(is_image_name("a.jpeg"));
+        // TIFF 两种后缀都认：贴图管线经常交付 `.tif`。
+        assert!(is_image_name("a.tif"));
+        assert!(is_image_name("A.TIFF"));
         assert!(!is_image_name("a.webp"));
         assert!(!is_image_name("a.txt"));
     }

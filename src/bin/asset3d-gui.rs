@@ -1434,7 +1434,7 @@ impl ViewportApp {
             return;
         }
         if !texmap::is_image_name(&path.to_string_lossy()) {
-            self.set_status("只支持 png / jpg / jpeg 贴图", true);
+            self.set_status("只支持 png / jpg / tif 贴图", true);
             return;
         }
         let name = doc.materials[material].name.clone();
@@ -1474,7 +1474,8 @@ impl ViewportApp {
         } else {
             Some(self.doc_dir.clone())
         };
-        let Some(path) = win32::pick_texture_file(owner, "选择贴图（png / jpg）", initial.as_deref())
+        let Some(path) =
+            win32::pick_texture_file(owner, "选择贴图（png / jpg / tif）", initial.as_deref())
         else {
             return;
         };
@@ -1499,7 +1500,7 @@ impl ViewportApp {
     fn auto_match_textures(&mut self) {
         let candidates = texmap::enumerate_images(&self.doc_dir, 400);
         if candidates.is_empty() {
-            self.tex_note = "目录里没有 png / jpg".to_string();
+            self.tex_note = "目录里没有 png / jpg / tif".to_string();
             self.set_status(
                 "没有可匹配的贴图：把图片放到模型同目录或 textures 子目录",
                 true,

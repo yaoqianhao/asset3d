@@ -355,10 +355,25 @@ fn extract_material(
         .or_else(|| typed(&mat.fbx.emission_color, crate::air::slot::EMISSIVE))
         .or_else(|| typed(&mat.fbx.emission_factor, crate::air::slot::EMISSIVE));
 
-    // 自发光颜色：FBX 的 EmissionColor 是线性 RGB，直接搬。
-    let emissive_factor = if mat.fbx.emission_color.has_value {
+    // 自发光 = EmissionColor × EmissionFactor。
+    //
+    // 只取颜色是错的：很多 FBX 把 `EmissiveColor` 写成 (1,1,1)、强度写成 0（没有
+    // 自发光），漏乘强度会让**每个** FBX 材质都自发光成一片白——白模贴图看上去
+    // 就像「贴图没生效」。强度缺省按 0 处理，只有显式声明的自发光才认。
+    let emission_intensity = if mat.fbx.emission_factor.has_value {
+        mat.fbx.emission_factor.value_vec4.x as f32
+    } else if mat.features.emission.enabled && mat.features.emission.is_explicit {
+        1.0
+    } else {
+        0.0
+    };
+    let emissive_factor = if mat.fbx.emission_color.has_value && emission_intensity > 0.0 {
         let value = mat.fbx.emission_color.value_vec4;
-        [value.x as f32, value.y as f32, value.z as f32]
+        [
+            (value.x as f32 * emission_intensity).max(0.0),
+            (value.y as f32 * emission_intensity).max(0.0),
+            (value.z as f32 * emission_intensity).max(0.0),
+        ]
     } else {
         [0.0, 0.0, 0.0]
     };
