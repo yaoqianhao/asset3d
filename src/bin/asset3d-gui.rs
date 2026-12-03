@@ -67,6 +67,11 @@ mod air_bin;
 #[path = "../export_core.rs"]
 #[allow(dead_code)]
 mod export_core;
+// 贴图绑定：与插件 `export_asset` 读同一份 `.texmap.json`、用同一套匹配与编码。
+// 视口这一侧多用「扫目录自动匹配」和「相对路径落盘」，插件那侧只能经宿主读盘，
+// 所以模块里把「怎么读字节」留给调用方注入。
+#[path = "../texmap.rs"]
+mod texmap;
 
 mod viewport;
 
@@ -497,6 +502,13 @@ fn main() {
         panel_open: false,
         panel_scroll: 0,
         popup_open: false,
+        doc: None,
+        doc_dir: PathBuf::new(),
+        bindings: texmap::Bindings::default(),
+        tex_open: false,
+        tex_scroll: 0,
+        tex_selected: None,
+        tex_note: String::new(),
         status: String::new(),
         status_bad: false,
         layout: None,
@@ -611,6 +623,23 @@ struct ViewportApp {
     panel_scroll: usize,
     /// AIR 导出菜单（bin / json / 两者）是否展开。
     popup_open: bool,
+
+    // ---- 贴图绑定（给白模套准备好的贴图）----
+    /// 解析后的 AIR。视口必须自己留一份：贴图绑定要改材质的 `base_color_texture`，
+    /// 只留合并后的 `Scene` 就改不动了。
+    doc: Option<air::AirDoc>,
+    /// 源资产所在目录：外部贴图与 `.texmap.json` 都相对它解析。
+    doc_dir: PathBuf,
+    /// 材质 → 贴图绑定，与源文件旁的 `.texmap.json` 同步。
+    bindings: texmap::Bindings,
+    /// 贴图面板是否展开。
+    tex_open: bool,
+    /// 贴图面板滚动偏移（第一条可见行）。
+    tex_scroll: usize,
+    /// 当前选中的材质：拖一张图片进窗口时套给它。
+    tex_selected: Option<usize>,
+    /// 面板底部的一行结果（自动匹配结果 / 读不到的贴图）。
+    tex_note: String,
     /// 状态条文字。导出结果、载入失败都写这里——视口没有别的输出窗口。
     status: String,
     /// 状态条是不是错误态（配色不同）。
@@ -681,7 +710,23 @@ impl ViewportApp {
     /// 解析资产并上传到 GPU。失败时**保持现有画面**：打不开的文件不该把已经
     /// 看得见的东西弄丢。
     fn load(&mut self, path: &Path) -> Result<(), String> {
-        let mut scene = scene::load(path)?;
+        let (mut doc, dir) = scene::parse(path)?;
+        // 白模可能一个材质都没有：先补一个「默认材质」，否则贴图没有地方挂，
+        // 面板里也是一片空白。
+        texmap::ensure_materials(&mut doc);
+        // 绑定文件跟着资产走：`model.fbx` 旁边的 `model.fbx.texmap.json`。
+        // 读不懂也只是没有绑定，不影响看图，所以失败不往上抛。
+        let mut bindings = texmap::load_sidecar(path);
+        bindings.retain_materials(doc.materials.len());
+        // 先在局部变量上把场景建出来，成功之后再提交状态：建场景失败（例如资产里
+        // 没有可画的网格）时不能留下「新文档 + 旧路径」的半截状态。
+        let mut scene = Self::scene_from(&doc, &bindings, &dir)?;
+        self.doc = Some(doc);
+        self.doc_dir = dir;
+        self.bindings = bindings;
+        self.tex_selected = None;
+        self.tex_scroll = 0;
+        self.tex_note.clear();
         if let Some(gfx) = &mut self.gfx {
             gfx.set_scene(&scene);
         }
@@ -777,6 +822,14 @@ impl ViewportApp {
         self.camera = viewport::gfx::idle_camera();
         self.current = None;
         self.popup_open = false;
+        // 贴图绑定是「跟资产走」的状态：资产卸了它必须一起清，否则下一个模型会
+        // 沿用上一个的材质下标。
+        self.doc = None;
+        self.doc_dir = PathBuf::new();
+        self.bindings = texmap::Bindings::default();
+        self.tex_selected = None;
+        self.tex_scroll = 0;
+        self.tex_note.clear();
         self.status.clear();
         self.status_bad = false;
         self.ui_dirty = true;
@@ -1038,6 +1091,7 @@ impl ViewportApp {
     fn toggle_panel(&mut self) {
         self.panel_open = !self.panel_open;
         if self.panel_open {
+            self.tex_open = false;
             self.sync_workspace(false);
         }
         self.ui_dirty = true;
@@ -1100,6 +1154,15 @@ impl ViewportApp {
             ui::ButtonId::NextAnim => self.step_animation(1),
             ui::ButtonId::Bones => self.toggle_bones(),
             ui::ButtonId::Panel => self.toggle_panel(),
+            ui::ButtonId::Textures => {
+                // 两个面板都靠左/右边缘，同时开着会互相盖住；开一个就收另一个。
+                self.tex_open = !self.tex_open;
+                if self.tex_open {
+                    self.panel_open = false;
+                }
+                self.ui_dirty = true;
+                self.redraw();
+            }
             ui::ButtonId::ExportAir => {
                 // 没有资产时导出菜单没有意义：直接提示，免得用户选了格式才发现没源。
                 if self.current.is_none() {
@@ -1135,12 +1198,15 @@ impl ViewportApp {
     }
 
     /// 导出 AIR。`format` 取 `bin` / `json` / `both`，语义与插件 `tools.rs` 完全一致
-    /// （都走 [`export_core::export_air`]）。
+    /// （都走 [`export_core::export_doc`]）。
+    ///
+    /// 注意导出的是**内存里这份** AIR：视口可能刚给白模套过贴图，回头重读源文件会
+    /// 把用户配好的贴图全部丢掉（`export_air` 干的就是「重读」这件事）。
     fn export_air(&mut self, format: &str) {
-        let Some(source) = self.current.as_ref().map(PathBuf::from) else {
+        if self.current.is_none() || self.doc.is_none() {
             self.set_status("先导入一个资产，再导出 AIR", true);
             return;
-        };
+        }
         let owner = hwnd_of_opt(self.window.as_deref());
         let stem = self.export_stem();
         let want_bin = format == "bin" || format == "both";
@@ -1172,9 +1238,35 @@ impl ViewportApp {
             "json" => "AIR JSON",
             _ => "AIR（二进制 + JSON）",
         };
-        match export_core::export_air(&source, format, out_bin.as_deref(), out_json.as_deref()) {
+        // 有绑定贴图读不到就拒绝导出：写出一份「少了贴图」的 AIR，比直接报错更难查。
+        let doc = match self.display_doc() {
+            Ok((doc, report)) if report.failed.is_empty() => doc,
+            Ok((_, report)) => {
+                let err = format!(
+                    "{} 张绑定贴图读不到：{}",
+                    report.failed.len(),
+                    report.failed.join("、")
+                );
+                self.set_status(format!("导出{what}失败：{err}"), true);
+                return;
+            }
+            Err(err) => {
+                self.set_status(format!("导出{what}失败：{err}"), true);
+                return;
+            }
+        };
+        let textured = doc
+            .materials
+            .iter()
+            .filter(|material| material.base_color_texture.is_some())
+            .count();
+        match export_core::export_doc(&doc, format, out_bin.as_deref(), out_json.as_deref()) {
             Ok(exported) => {
-                let text = format!("已导出{what}：{}", exported.summary());
+                let text = if textured > 0 {
+                    format!("已导出{what}（{textured} 个材质带贴图）：{}", exported.summary())
+                } else {
+                    format!("已导出{what}：{}", exported.summary())
+                };
                 eprintln!("asset3d-gui: {text}");
                 self.set_status(text, false);
             }
@@ -1217,6 +1309,307 @@ impl ViewportApp {
                     win32::show_error(owner, "asset3d 导出加载器失败", &err);
                 }
             }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 贴图绑定（给白模套准备好的贴图）
+    // ------------------------------------------------------------------
+
+    /// 当前文档 + 绑定 → 一份可导出 / 可建场景的 AIR（贴图以 base64 内嵌）。
+    ///
+    /// 这里是「白模上色」的唯一出口：GUI 显示、导出、清点带贴图的材质数，都读它。
+    /// 读盘用 `std::fs`（视口没有宿主闸门可借，本来就是独立进程）。
+    fn display_doc(&self) -> Result<(air::AirDoc, texmap::ApplyReport), String> {
+        let Some(doc) = &self.doc else {
+            return Err("还没有载入资产".to_string());
+        };
+        Ok(Self::materialized(doc, &self.bindings, &self.doc_dir))
+    }
+
+    /// 把绑定灌进文档的纯函数版本：不读 `self`，失败也不改任何状态。
+    ///
+    /// `load` 先算场景、成功后才提交 `doc` / `bindings`，避免「解析成功但建场景失败」
+    /// 时留下「新文档 + 旧路径」的半截状态（下一次导出会写错名字）。
+    fn materialized(
+        doc: &air::AirDoc,
+        bindings: &texmap::Bindings,
+        dir: &Path,
+    ) -> (air::AirDoc, texmap::ApplyReport) {
+        let mut display = doc.clone();
+        if bindings.is_empty() {
+            return (display, texmap::ApplyReport::default());
+        }
+        let base = dir.to_string_lossy().to_string();
+        let mut read = |path: &str| -> Result<Vec<u8>, String> {
+            std::fs::read(path).map_err(|err| format!("{path}：{err}"))
+        };
+        let report = texmap::apply(&mut display, bindings, &base, &mut read);
+        (display, report)
+    }
+
+    /// 用「给定文档 + 绑定」建场景。读不到的贴图只记一行，不让整次重建失败。
+    fn scene_from(
+        doc: &air::AirDoc,
+        bindings: &texmap::Bindings,
+        dir: &Path,
+    ) -> Result<scene::Scene, String> {
+        let (display, report) = Self::materialized(doc, bindings, dir);
+        if !report.failed.is_empty() {
+            eprintln!(
+                "asset3d-gui: 有 {} 张绑定贴图读不到：{}",
+                report.failed.len(),
+                report.failed.join("、")
+            );
+        }
+        scene::build(&display, dir)
+    }
+
+    /// 用「当前文档 + 绑定」建场景。
+    fn build_scene(&self) -> Result<scene::Scene, String> {
+        let Some(doc) = &self.doc else {
+            return Err("还没有载入资产".to_string());
+        };
+        Self::scene_from(doc, &self.bindings, &self.doc_dir)
+    }
+
+    /// 改完绑定后重建场景：相机与播放头保留，只换几何 / 材质 / 贴图。
+    fn rebuild_scene(&mut self, refit: bool) {
+        let mut scene = match self.build_scene() {
+            Ok(scene) => scene,
+            Err(err) => {
+                self.set_status(format!("重建场景失败：{err}"), true);
+                return;
+            }
+        };
+        let rig = scene.rig.take();
+        if let Some(gfx) = &mut self.gfx {
+            gfx.set_scene(&scene);
+        }
+        if let Some(rig) = &rig {
+            if let Some(gfx) = &mut self.gfx {
+                gfx.set_skeleton(rig.bone_lines(), rig.joint_points());
+                gfx.set_skeleton_visible(self.show_bones);
+            }
+            if self.animation.is_none() {
+                self.animation = rig.pick_animation(None);
+                self.animation_name = self
+                    .animation
+                    .and_then(|index| rig.animation_name(index))
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string);
+            }
+        } else if let Some(gfx) = &mut self.gfx {
+            gfx.set_skeleton(&[], &[]);
+            gfx.set_timeline(None);
+        }
+        self.rig = rig;
+        if refit {
+            self.camera = Orbit::fit(scene.center, scene.radius);
+        }
+        self.time = self.time.min(self.duration());
+        self.pose();
+        self.ui_dirty = true;
+        if let Some(window) = &self.window {
+            window.request_redraw();
+        }
+        eprintln!(
+            "asset3d-gui: 场景已按贴图绑定重建（{} 张解码贴图）",
+            scene.texture_count
+        );
+    }
+
+    /// 给一个材质套上图片。路径按「相对资产目录」存，整个工作区搬走也不会丢。
+    fn assign_texture(&mut self, material: usize, path: &Path) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.set_status("先导入一个白模，再配贴图", true);
+            return;
+        };
+        if material >= doc.materials.len() {
+            return;
+        }
+        if !texmap::is_image_name(&path.to_string_lossy()) {
+            self.set_status("只支持 png / jpg / jpeg 贴图", true);
+            return;
+        }
+        let name = doc.materials[material].name.clone();
+        let has_uv = texmap::has_uv(doc, material);
+        let bytes = std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0);
+        let texture = texmap::relativize(&self.doc_dir, path);
+        self.bindings.set(material, &name, texture);
+        self.tex_selected = Some(material);
+        self.tex_note = format!("已套用 {}", file_name_of(path));
+        self.save_bindings();
+        self.rebuild_scene(false);
+        let mut text = format!(
+            "贴图：{} → 材质「{}」（{}）",
+            file_name_of(path),
+            name,
+            util::format_bytes(bytes)
+        );
+        if !has_uv {
+            text.push_str("；这个网格没有 UV，贴图只会显示单色");
+        }
+        self.set_status(text, !has_uv);
+    }
+
+    /// 弹对话框给某个材质选图。
+    fn pick_texture(&mut self, material: usize) {
+        let owner = hwnd_of_opt(self.window.as_deref());
+        let initial = if self.doc_dir.as_os_str().is_empty() {
+            self.dialog_root()
+        } else {
+            Some(self.doc_dir.clone())
+        };
+        let Some(path) = win32::pick_texture_file(owner, "选择贴图（png / jpg）", initial.as_deref())
+        else {
+            return;
+        };
+        self.assign_texture(material, &path);
+    }
+
+    /// 清掉某个材质的绑定。素材自带的贴图会随之回退（不是删源文件）。
+    fn clear_texture(&mut self, material: usize) {
+        if !self.bindings.clear(material) {
+            return;
+        }
+        self.tex_note = "已清除该材质的绑定".to_string();
+        self.save_bindings();
+        self.rebuild_scene(false);
+        self.set_status("已清除贴图绑定", false);
+    }
+
+    /// 按文件名把目录里的贴图自动匹配到材质（已绑定的不动）。
+    fn auto_match_textures(&mut self) {
+        let candidates = texmap::enumerate_images(&self.doc_dir, 400);
+        if candidates.is_empty() {
+            self.tex_note = "目录里没有 png / jpg".to_string();
+            self.set_status(
+                "没有可匹配的贴图：把图片放到模型同目录或 textures 子目录",
+                true,
+            );
+            self.ui_dirty = true;
+            self.redraw();
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            self.set_status("先导入一个白模，再自动匹配", true);
+            return;
+        };
+        let (bindings, report) = texmap::auto_match(doc, &candidates, false, &self.bindings);
+        self.bindings = bindings;
+        self.tex_note = report.summary();
+        self.save_bindings();
+        self.rebuild_scene(false);
+        self.set_status(report.summary(), report.matched == 0);
+    }
+
+    fn clear_all_textures(&mut self) {
+        if self.bindings.is_empty() {
+            self.set_status("本来就没有贴图绑定", false);
+            return;
+        }
+        self.bindings.clear_all();
+        self.tex_note = "已清除全部绑定".to_string();
+        self.save_bindings();
+        self.rebuild_scene(false);
+        self.set_status("已清除全部贴图绑定", false);
+    }
+
+    /// 把绑定写回 `<资产>.texmap.json`。失败只提示，不影响当前画面。
+    fn save_bindings(&mut self) {
+        let Some(current) = self.current.as_ref() else {
+            return;
+        };
+        match texmap::save_sidecar(Path::new(current), &self.bindings) {
+            Ok(path) => eprintln!("asset3d-gui: 贴图绑定已写入 {}", path.display()),
+            Err(err) => {
+                eprintln!("asset3d-gui: 贴图绑定写入失败：{err}");
+                self.tex_note = format!("绑定没能保存：{err}");
+            }
+        }
+    }
+
+    /// 面板里的材质行：`(材质名, 贴图状态)`。
+    fn texture_rows(&self) -> Vec<(String, String)> {
+        let Some(doc) = &self.doc else {
+            return Vec::new();
+        };
+        doc.materials
+            .iter()
+            .enumerate()
+            .map(|(index, material)| {
+                let name = if material.name.trim().is_empty() {
+                    format!("#{index}")
+                } else {
+                    material.name.clone()
+                };
+                let status = match self.bindings.get(index) {
+                    Some(texture) => format!("✓ {}", file_name_of(Path::new(texture))),
+                    None => match material.base_color_texture {
+                        Some(slot) => doc
+                            .textures
+                            .get(slot as usize)
+                            .map(|texture| format!("内置 {}", texture.name))
+                            .unwrap_or_else(|| "内置贴图".to_string()),
+                        None => "未贴图".to_string(),
+                    },
+                };
+                (name, status)
+            })
+            .collect()
+    }
+
+    /// 贴图面板底部那一行：优先显示最近一次操作的结果。
+    fn texture_footer(&self) -> String {
+        if !self.tex_note.is_empty() {
+            return self.tex_note.clone();
+        }
+        if self.doc.is_none() {
+            return "先导入一个白模".to_string();
+        }
+        if self.bindings.is_empty() {
+            "点「选图」或把图片拖到某一行".to_string()
+        } else {
+            format!("{} 条绑定 · 自动保存", self.bindings.len())
+        }
+    }
+
+    /// 拖进来的文件：图片 → 套到选中（或第一个还没贴图的）材质；其它 → 当资产打开。
+    fn handle_dropped_file(&mut self, path: &Path) {
+        if self.doc.is_some() && texmap::is_image_name(&path.to_string_lossy()) {
+            let material_count = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
+            let target = self
+                .tex_selected
+                .filter(|index| *index < material_count)
+                .or_else(|| (0..material_count).find(|index| self.bindings.get(*index).is_none()));
+            match target {
+                Some(material) => self.assign_texture(material, path),
+                None => self.set_status("这份资产没有可绑定的材质", true),
+            }
+            return;
+        }
+        if let Err(err) = self.load(path) {
+            eprintln!("asset3d-gui: 打开 {} 失败：{err}", path.display());
+            self.report(0, "load_failed", &err);
+        }
+    }
+
+    /// 贴图面板滚动。与目录面板一样：滚到头就停住。
+    fn scroll_textures(&mut self, delta: isize) {
+        let total = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
+        let visible = self
+            .layout
+            .as_ref()
+            .map(|layout| layout.tex_visible_rows)
+            .unwrap_or(0)
+            .max(1);
+        let max = total.saturating_sub(visible) as isize;
+        let next = (self.tex_scroll as isize + delta).clamp(0, max) as usize;
+        if next != self.tex_scroll {
+            self.tex_scroll = next;
+            self.ui_dirty = true;
+            self.redraw();
         }
     }
 
@@ -1486,6 +1879,29 @@ impl ViewportApp {
                 self.selftest_tag("loader");
                 self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportLoader));
             }
+            // 贴图面板：点开 → 下一拍（等布局重算）确认材质行出来了并截图。
+            13 => {
+                self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::Textures));
+            }
+            14 => {
+                let rows = self
+                    .layout
+                    .as_ref()
+                    .map(|layout| layout.tex_rows.len())
+                    .unwrap_or(0);
+                let materials = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
+                let ok = self.tex_open && rows > 0 && rows == materials;
+                if !ok {
+                    if let Some(selftest) = self.selftest.as_mut() {
+                        selftest.failed = true;
+                    }
+                }
+                self.selftest_note(format!(
+                    "贴图面板 open={} 可见材质行={rows} 材质总数={materials}（ok={ok}）",
+                    self.tex_open
+                ));
+                self.selftest_shot("03-texture-panel");
+            }
             _ => self.selftest_finish(),
         }
     }
@@ -1627,7 +2043,9 @@ impl ViewportApp {
             .unwrap_or(false);
 
         // 读回：视口不认识 `.air.bin`，资产解析链上唯一的入口就是 `air_bin::decode`，
-        // 所以「能被现有加载路径读回」= 魔数对 + decode 成功 + 与源资产逐顶点抽样一致。
+        // 所以「能被现有加载路径读回」= 魔数对 + decode 成功 + 与**视口当前这份文档**
+        // 逐顶点抽样一致。比对基准必须是 `display_doc`（含贴图绑定）而不是重读源文件：
+        // 白模套过贴图之后，重读源文件得到的文档贴图数少一张，比对必然失败。
         let (readback_ok, readback) = match bin.as_ref() {
             Some((path, ..)) => match std::fs::read(path) {
                 Ok(bytes) if !air_bin::looks_like_airb(&bytes) => (
@@ -1636,11 +2054,9 @@ impl ViewportApp {
                 ),
                 Ok(bytes) => match air_bin::decode(&bytes) {
                     Ok(doc) => {
-                        let verify = if asset.is_empty() {
-                            Err("没有源资产可比对".to_string())
-                        } else {
-                            export_core::import_doc(Path::new(&asset))
-                                .and_then(|source| export_core::verify(&source, &doc))
+                        let verify = match self.display_doc() {
+                            Ok((expected, _)) => export_core::verify(&expected, &doc),
+                            Err(err) => Err(err),
                         };
                         match verify {
                             Ok(()) => (
@@ -1653,7 +2069,7 @@ impl ViewportApp {
                                     "materials": doc.materials.len(),
                                     "textures": doc.textures.len(),
                                     "animations": doc.animations.len(),
-                                    "detail": "air_bin::decode 成功，且与源资产抽样逐分量一致",
+                                    "detail": "air_bin::decode 成功，且与视口文档（含贴图绑定）抽样逐分量一致",
                                 }),
                             ),
                             Err(err) => (
@@ -1817,6 +2233,10 @@ impl ViewportApp {
             .unwrap_or_default();
         let truncated = self.workspace.as_ref().map(|scan| scan.truncated).unwrap_or(false);
         let timeline_info = self.timeline_text();
+        // 贴图面板的行也是「复制一份再借出去」：`LayoutInput` 借它，下面要可变借用
+        // `self` 存布局。
+        let tex_rows = self.texture_rows();
+        let tex_footer = self.texture_footer();
         let input = ui::LayoutInput {
             width,
             height,
@@ -1831,6 +2251,13 @@ impl ViewportApp {
                 truncated,
                 scroll: self.panel_scroll,
                 labels: &labels,
+            },
+            tex: ui::TexView {
+                open: self.tex_open,
+                selected: self.tex_selected,
+                scroll: self.tex_scroll,
+                rows: &tex_rows,
+                footer: &tex_footer,
             },
             popup: self.popup_open,
             status: &self.status,
@@ -1954,6 +2381,16 @@ impl ViewportApp {
                 self.ui_dirty = true;
                 self.export_air("both");
             }
+            // 贴图面板：行只负责选中（拖放的目标），按钮各做各的。
+            ui::Hit::TexRow(index) => {
+                self.tex_selected = Some(index);
+                self.ui_dirty = true;
+                self.redraw();
+            }
+            ui::Hit::TexPick(index) => self.pick_texture(index),
+            ui::Hit::TexClear(index) => self.clear_texture(index),
+            ui::Hit::TexOp(ui::TexOp::Auto) => self.auto_match_textures(),
+            ui::Hit::TexOp(ui::TexOp::ClearAll) => self.clear_all_textures(),
         }
     }
 
@@ -2408,13 +2845,7 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                     self.ask_for_file();
                 }
             }
-            // 拖文件进窗口直接看：比「按 O 再翻目录」快，也是看图工具的通用手势。
-            WindowEvent::DroppedFile(path) => {
-                if let Err(err) = self.load(&path) {
-                    eprintln!("asset3d-gui: 打开 {} 失败：{err}", path.display());
-                    self.report(0, "load_failed", &err);
-                }
-            }
+            WindowEvent::DroppedFile(path) => self.handle_dropped_file(&path),
             WindowEvent::MouseInput {
                 state,
                 button: MouseButton::Left,
@@ -2466,8 +2897,21 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                     MouseScrollDelta::PixelDelta(pos) => (pos.y / 60.0) as f32,
                 };
                 // 指针在面板上：滚轮滚列表；否则照旧缩放视角。
-                let over_panel = self
-                    .last_cursor
+                let cursor = self.last_cursor;
+                let over_tex = cursor
+                    .map(|cursor| {
+                        self.layout
+                            .as_ref()
+                            .map(|layout| {
+                                layout
+                                    .tex_panel
+                                    .map(|rect| rect.contains(cursor.x as f32, cursor.y as f32))
+                                    .unwrap_or(false)
+                            })
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                let over_panel = cursor
                     .map(|cursor| {
                         self.layout
                             .as_ref()
@@ -2475,7 +2919,10 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                             .unwrap_or(false)
                     })
                     .unwrap_or(false);
-                if over_panel && self.panel_open {
+                if over_tex && self.tex_open {
+                    // 贴图面板一行更高，滚一格走两行，别让 40 个材质要滚很久。
+                    self.scroll_textures(-(steps * 2.0) as isize);
+                } else if over_panel && self.panel_open {
                     self.scroll_panel(-(steps * 3.0) as isize);
                 } else {
                     self.camera.zoom(steps);
@@ -2492,6 +2939,20 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                 ..
             } => match logical_key.as_ref() {
                 Key::Character("o") | Key::Character("O") => self.ask_for_file(),
+                // 贴图面板：`T` 开合，`M` 按文件名自动匹配（白模上色的两步）。
+                Key::Character("t") | Key::Character("T") => {
+                    self.tex_open = !self.tex_open;
+                    if self.tex_open {
+                        self.panel_open = false;
+                    }
+                    self.ui_dirty = true;
+                    self.redraw();
+                }
+                Key::Character("m") | Key::Character("M") => {
+                    if self.tex_open {
+                        self.auto_match_textures();
+                    }
+                }
                 Key::Named(NamedKey::Escape) => self.unload(),
                 // 第三刀：空格播放 / 暂停，左右键逐帧（1/30s），PageUp/PageDown 跳
                 // 半秒；`L` 循环开关、`B` 骨骼线框、`N` 下一条动画。
@@ -2574,6 +3035,16 @@ fn hwnd_of(window: &Window) -> isize {
 
 fn hwnd_of_opt(window: Option<&Window>) -> isize {
     window.map(hwnd_of).unwrap_or(0)
+}
+
+/// 只取文件名，取不到就把整条路径原样给出来。
+///
+/// 状态条与材质行都很窄：显示 `textures/skin_basecolor_2k.png` 会挤掉真正重要的
+/// 信息（套给了哪个材质），只留文件名刚好。
+fn file_name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 /// 同一资产的 `--standalone` 只开一个窗口：互斥体名按绝对路径哈希。

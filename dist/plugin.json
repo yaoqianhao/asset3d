@@ -133,6 +133,7 @@
             "type": "boolean"
           },
           "embedTextures": {
+            "default": false,
             "description": "是否把贴图以 base64 内嵌进 AIR，默认 false",
             "type": "boolean"
           },
@@ -151,6 +152,11 @@
           },
           "path": {
             "description": "源资产路径",
+            "type": "string"
+          },
+          "textureDir": {
+            "default": "",
+            "description": "可选：按文件名把该目录（工作区相对）里的 png/jpg 贴图自动匹配到材质上再导出；与资产同目录的 `.texmap.json` 绑定文件也会自动套用",
             "type": "string"
           }
         },

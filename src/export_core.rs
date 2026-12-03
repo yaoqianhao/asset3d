@@ -93,15 +93,28 @@ pub fn export_air(
     out_bin: Option<&Path>,
     out_json: Option<&Path>,
 ) -> Result<Exported, String> {
+    let doc = import_doc(source)?;
+    export_doc(&doc, format, out_bin, out_json)
+}
+
+/// 把**已经在内存里的** AIR 落盘。
+///
+/// 与 [`export_air`] 的区别只有「文档从哪来」：视口在内存里改了材质贴图（白模
+/// 上色），导出必须用这份改过的文档，而不是回头重读源文件——重读会把用户刚配好
+/// 的贴图全部丢掉。插件侧没有内存文档，走 [`export_air`]。
+pub fn export_doc(
+    doc: &AirDoc,
+    format: &str,
+    out_bin: Option<&Path>,
+    out_json: Option<&Path>,
+) -> Result<Exported, String> {
     if !matches!(format, "bin" | "json" | "both") {
         return Err(format!("format 只能是 bin / json / both，收到 `{format}`"));
     }
-    let doc = import_doc(source)?;
     // 阻断级问题一律不落盘：写出「能读但画不对」的资产，比直接报错难查一个数量级。
     if doc.has_errors() {
         return Err(format!(
-            "{} 存在 {} 条阻断级问题，已拒绝写出 AIR：\n{}",
-            source.display(),
+            "存在 {} 条阻断级问题，已拒绝写出 AIR：\n{}",
             doc.errors.len(),
             doc.error_report()
         ));
@@ -109,13 +122,13 @@ pub fn export_air(
     let mut paths: Vec<(PathBuf, u64)> = Vec::new();
     if format == "bin" || format == "both" {
         let target = out_bin.ok_or_else(|| "缺少 .air.bin 目标路径".to_string())?;
-        let bytes = encode_bin(&doc)?;
+        let bytes = encode_bin(doc)?;
         write_bytes(target, &bytes)?;
         paths.push((target.to_path_buf(), bytes.len() as u64));
     }
     if format == "json" || format == "both" {
         let target = out_json.ok_or_else(|| "缺少 .air.json 目标路径".to_string())?;
-        let text = encode_json(&doc)?;
+        let text = encode_json(doc)?;
         write_bytes(target, text.as_bytes())?;
         paths.push((target.to_path_buf(), text.len() as u64));
     }
@@ -438,4 +451,107 @@ pub fn civil_from_unix_days(days: i64) -> (i64, u32, u32) {
     let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
     let month = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
     (if month <= 2 { y + 1 } else { y }, month, day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::air::{AirMaterial, AirMesh};
+
+    fn sample() -> AirDoc {
+        let mut doc = AirDoc::new("fbx", "white.fbx");
+        doc.materials.push(AirMaterial {
+            index: 0,
+            name: "Skin".to_string(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            ..Default::default()
+        });
+        let mut mesh = AirMesh::default();
+        mesh.name = "body".to_string();
+        mesh.positions = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        mesh.normals = vec![[0.0, 0.0, 1.0]; 3];
+        mesh.uvs = vec![[0.0, 0.0]; 3];
+        mesh.indices = vec![0, 1, 2];
+        // AABB 由导入器算好写死，`finalize` 不会重算；这里手工对齐，否则导出的
+        // 回读自检会按「AABB 与顶点不符」拒写。
+        mesh.aabb_min = [0.0, 0.0, 0.0];
+        mesh.aabb_max = [1.0, 1.0, 0.0];
+        doc.meshes.push(mesh);
+        doc.finalize();
+        doc
+    }
+
+    /// 贴图 MIME 为空（外部贴图已丢失）时也要能编码 + 回读。
+    ///
+    /// 字段带 `skip_serializing_if` 却没有 `default` 的经典陷阱：JSON 里省掉字段，
+    /// 回读按必填报错，于是「带一张坏贴图的资产」永远导不出来。
+    #[test]
+    fn texture_without_mime_round_trips_json() {
+        let mut doc = sample();
+        doc.textures.push(crate::air::AirTexture {
+            index: 0,
+            name: "missing_external".to_string(),
+            slot: "DiffuseColor".to_string(),
+            mime_type: String::new(),
+            bytes: 0,
+            source_path: Some("D:/gone/skin.png".to_string()),
+            ..Default::default()
+        });
+        doc.materials[0].base_color_texture = Some(0);
+        doc.stats.texture_count = 1;
+
+        let text = encode_json(&doc).expect("空 MIME 的贴图必须能编码并回读");
+        assert!(
+            !text.contains("\"mime_type\""),
+            "空 MIME 不该写进 JSON：{text}"
+        );
+    }
+
+    #[test]
+    fn export_doc_refuses_blocking_errors() {
+        let mut doc = sample();
+        doc.errors.push("网格 #0 索引越界".to_string());
+        let err = export_doc(&doc, "json", None, Some(Path::new("out.air.json"))).unwrap_err();
+        assert!(err.contains("阻断级"), "应拒绝导出，实际：{err}");
+    }
+
+    #[test]
+    fn export_doc_requires_target_per_format() {
+        let doc = sample();
+        assert!(export_doc(&doc, "bin", None, None).is_err());
+        assert!(export_doc(&doc, "json", None, None).is_err());
+        assert!(export_doc(&doc, "both", None, None).is_err());
+        assert!(export_doc(&doc, "obj", None, None).is_err());
+    }
+
+    /// 视口导出走的是 `export_doc`：内存里改过的材质贴图必须原样落进 JSON。
+    #[test]
+    fn export_doc_writes_the_document_it_was_given() {
+        let mut doc = sample();
+        doc.textures.push(crate::air::AirTexture {
+            index: 0,
+            name: "skin".to_string(),
+            slot: "baseColorTexture".to_string(),
+            mime_type: "image/png".to_string(),
+            width: Some(1),
+            height: Some(1),
+            bytes: 1,
+            embedded: true,
+            data_base64: Some("AA==".to_string()),
+            source_path: None,
+        });
+        doc.materials[0].base_color_texture = Some(0);
+        doc.stats.texture_count = 1;
+
+        let dir = std::env::temp_dir().join(format!("asset3d-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("white.air.json");
+        let exported = export_doc(&doc, "json", None, Some(&target)).expect("导出应成功");
+        assert_eq!(exported.paths.len(), 1);
+        let text = std::fs::read_to_string(&target).unwrap();
+        assert!(text.contains("\"baseColorTexture\""), "材质应指向贴图");
+        assert!(text.contains("\"image/png\""), "贴图元数据应落盘");
+        assert!(text.contains("\"format\": \"air\""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

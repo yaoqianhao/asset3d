@@ -1,4 +1,4 @@
-﻿//! 视口进程需要的三个 Win32 能力：命名管道**服务端**、会话互斥体、管道名规范化。
+//! 视口进程需要的三个 Win32 能力：命名管道**服务端**、会话互斥体、管道名规范化。
 //!
 //! 与插件侧的 `src/pipe.rs`（客户端）是同一套约定的两端，改动要成对：
 //! 客户端每次命令开一条短连接、写一行、断开；这里的读循环按「读到 EOF 收工、
@@ -389,6 +389,21 @@ pub fn pick_asset_file(
         initial_dir,
         DialogKind::Open,
     )
+}
+
+/// 贴图选择对话框：只认视口能解码的 png / jpg（`image` 只开了这两个特性）。
+///
+/// 与 [`pick_asset_file`] 分开的理由很实际：同一个 `OPENFILENAMEW`，资产与贴图
+/// 的过滤器、默认扩展名不同，合成一个「带 mode 参数」的函数会让调用方每次多传
+/// 三个常量，还容易把资产对话框的默认扩展名带进贴图选择。
+pub fn pick_texture_file(
+    owner: isize,
+    title: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    const FILTER: &str =
+        "贴图 (*.png;*.jpg;*.jpeg)\0*.png;*.jpg;*.jpeg\0所有文件 (*.*)\0*.*\0";
+    pick_file(owner, title, FILTER, "png", "", initial_dir, DialogKind::Open)
 }
 
 /// 弹系统「保存文件」对话框，返回用户选定的目标路径；取消返回 `None`。

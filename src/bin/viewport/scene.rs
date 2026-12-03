@@ -1,4 +1,4 @@
-﻿//! 资产 → 可画的三角形集合（M-UI-3 第二刀 + 第三刀材质贴图）。
+//! 资产 → 可画的三角形集合（M-UI-3 第二刀 + 第三刀材质贴图）。
 //!
 //! AIR 的顶点留在 **mesh 局部空间**（见 `src/gltf.rs` 头注释第 2 条），世界坐标要按
 //! `AirNode` 的 TRS 沿父链累乘。视口只关心「一组三角形 + 一个包围盒」，所以这里把
@@ -118,6 +118,15 @@ pub struct Scene {
 
 /// 解析一个资产文件。返回的 `Scene` 可以直接塞进 GPU 缓冲。
 pub fn load(path: &Path) -> Result<Scene, String> {
+    let (doc, dir) = parse(path)?;
+    build(&doc, &dir)
+}
+
+/// 只解析成 AIR，不建场景。
+///
+/// 与 [`load`] 分开的原因：视口要把这份 `AirDoc` 留在内存里改材质（白模套贴图），
+/// 改完再 [`build`] 一次就能立刻看到效果——回头重读文件会把刚配好的贴图丢掉。
+pub fn parse(path: &Path) -> Result<(AirDoc, PathBuf), String> {
     let bytes = std::fs::read(path).map_err(|err| format!("读取文件失败：{err}"))?;
     if bytes.is_empty() {
         return Err("文件是空的".to_string());
@@ -156,7 +165,12 @@ pub fn load(path: &Path) -> Result<Scene, String> {
         }
         _ => crate::fbx::import(&mut doc, &bytes, &hint, true, true)?,
     }
-    merge(&doc, &dir)
+    Ok((doc, dir))
+}
+
+/// 把一份 AIR 文档合并成可画的场景（上传由调用方做）。
+pub fn build(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
+    merge(doc, dir)
 }
 
 /// 把 `AirDoc` 的所有网格按节点世界矩阵合并成一份顶点流，并按材质切分区。
@@ -1229,6 +1243,52 @@ mod tests {
         assert!(scene.parts[0].material.texture.is_none());
         assert_eq!(scene.texture_count, 0);
         assert_eq!(scene.parts[0].material.base_color, [0.9, 0.4, 0.1, 1.0]);
+    }
+
+    /// 白模上色后的形态：贴图是 base64 内嵌 + `baseColorTexture` 槽，必须真的绑上。
+    #[test]
+    fn embedded_base64_texture_binds_to_material() {
+        let mesh = quad_mesh(
+            vec![MaterialPart {
+                material: Some(0),
+                material_name: "Skin".to_string(),
+                triangle_offset: 0,
+                triangle_count: 2,
+            }],
+            vec![0, 1, 2, 0, 2, 3],
+        );
+        let mut doc = doc_with(mesh);
+        doc.materials = vec![AirMaterial {
+            name: "Skin".to_string(),
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            base_color_texture: Some(0),
+            ..Default::default()
+        }];
+        doc.textures = vec![AirTexture {
+            name: "skin".to_string(),
+            slot: "baseColorTexture".to_string(),
+            mime_type: "image/png".to_string(),
+            width: Some(1),
+            height: Some(1),
+            bytes: 68,
+            embedded: true,
+            data_base64: Some(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+                    .to_string(),
+            ),
+            source_path: Some("textures/skin.png".to_string()),
+            ..Default::default()
+        }];
+        doc.stats.texture_count = 1;
+
+        let scene = merge(&doc, Path::new(".")).expect("merge");
+        assert_eq!(scene.texture_count, 1, "内嵌贴图必须被解码并计入张数");
+        let texture = scene.parts[0]
+            .material
+            .texture
+            .as_ref()
+            .expect("材质应绑上内嵌贴图");
+        assert_eq!((texture.width, texture.height), (1, 1));
     }
 
     /// baseColor 的非法值要收敛：NaN → 1.0，越界 clamp，alpha 先当不透明。

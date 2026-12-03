@@ -112,7 +112,13 @@ pub fn catalog() -> Value {
                     },
                     "embedTextures": {
                         "type": "boolean",
-                        "description": "是否把贴图以 base64 内嵌进 AIR，默认 false"
+                        "description": "是否把贴图以 base64 内嵌进 AIR，默认 false",
+                        "default": false
+                    },
+                    "textureDir": {
+                        "type": "string",
+                        "description": "可选：按文件名把该目录（工作区相对）里的 png/jpg 贴图自动匹配到材质上再导出；与资产同目录的 `.texmap.json` 绑定文件也会自动套用",
+                        "default": ""
                     }
                 },
                 "required": ["path"],
@@ -266,7 +272,10 @@ fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
         )));
     }
 
-    let (rel, doc) = load(host, &path, animations, embed)?;
+    let (rel, mut doc) = load(host, &path, animations, embed)?;
+    // 贴图绑定要在阻断级检查之前套用：绑定本身不会让资产变得更坏，但套完之后
+    // 导出的才是「用户看到的那份资产」。
+    let texture_lines = apply_textures(host, &rel, &mut doc, string_arg(args, "textureDir").as_deref())?;
     // 阻断级问题一律不落盘：写出「能读但画不对」的资产，比直接报错难查一个数量级。
     if doc.has_errors() {
         return Err(ToolError::fail(format!(
@@ -280,6 +289,7 @@ fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
 
     let mut lines = Vec::new();
     lines.push(format!("导出 AIR：{rel}"));
+    lines.extend(texture_lines);
 
     if format == "bin" || format == "both" {
         let (target, renamed) = match &wanted_out {
@@ -349,6 +359,101 @@ fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
             .to_string(),
     );
     Ok(lines.join("\n"))
+}
+
+/// 把「准备好的贴图」套到材质上，返回要写进回包的几行说明。
+///
+/// 两条来源，顺序是刻意的：
+/// 1. 资产同目录的 `.texmap.json`（用户在视口里逐条挑出来的结果，优先级最高）；
+/// 2. `textureDir` 参数指定的目录，按材质名 / 文件名自动匹配——只补还没绑定的
+///    材质（`overwrite=false`），不覆盖人工选择。
+fn apply_textures(
+    host: &Host,
+    rel: &str,
+    doc: &mut AirDoc,
+    texture_dir: Option<&str>,
+) -> Result<Vec<String>, ToolError> {
+    let base = rel.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("").to_string();
+    let sidecar = crate::texmap::sidecar_rel(rel);
+    let mut bindings = match host.read_bytes(&sidecar) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            crate::texmap::Bindings::from_json(&text).map_err(ToolError::fail)?
+        }
+        // 没有绑定文件是常态：白模第一次导出时本来就还没配过贴图。
+        Err(_) => crate::texmap::Bindings::default(),
+    };
+    let mut lines = Vec::new();
+    if !bindings.is_empty() {
+        lines.push(format!(
+            "贴图绑定：`{sidecar}` 里 {} 条记录",
+            bindings.len()
+        ));
+    }
+    if let Some(dir) = texture_dir {
+        let candidates = list_images(host, dir)?;
+        if candidates.is_empty() {
+            lines.push(format!("贴图目录 `{dir}` 里没有 png/jpg，跳过自动匹配"));
+        } else {
+            let (merged, report) = crate::texmap::auto_match(doc, &candidates, false, &bindings);
+            bindings = merged;
+            lines.push(format!("贴图自动匹配：{}", report.summary()));
+        }
+    }
+    if bindings.is_empty() {
+        return Ok(lines);
+    }
+    // 资产重导之后材质数量可能变了：越界的绑定直接丢掉，别让一条过期记录
+    // 把整次导出拦下来。
+    bindings.retain_materials(doc.materials.len());
+    let mut read = |path: &str| -> Result<Vec<u8>, String> {
+        let key = host.normalize_path(path);
+        host.read_bytes(&key).map_err(|err| err.message)
+    };
+    let report = crate::texmap::apply(doc, &bindings, &base, &mut read);
+    lines.push(format!("贴图套用：{}", report.summary()));
+    if !report.failed.is_empty() {
+        lines.push(format!("  读不到的贴图：{}", report.failed.join("、")));
+    }
+    Ok(lines)
+}
+
+/// 列一个目录里的贴图候选（只看这一层）。
+///
+/// 与视口的两层扫描不同：插件侧每次目录访问都吃宿主 200 次的调用配额，扫太宽
+/// 会把配额吃光，最后报成一条看不懂的「宿主调用失败」。
+///
+/// 候选路径转成**工作区绝对路径**：`apply` 只把相对路径按资产目录解析，而贴图
+/// 目录经常和模型不在同一个子目录里。绝对路径经 `host.normalize_path` 会变回
+/// 工作区相对路径，宿主闸门照常放行。
+fn list_images(host: &Host, dir: &str) -> Result<Vec<crate::texmap::Candidate>, ToolError> {
+    let start = host.normalize_path(dir);
+    let entries = host.list(&start).map_err(|err| {
+        ToolError::fail(format!(
+            "贴图目录 `{}` 不可访问：{}",
+            if start.is_empty() { "<根>" } else { &start },
+            err.message
+        ))
+    })?;
+    let root = host.workspace_root().replace('\\', "/");
+    let root = root.trim_end_matches('/');
+    let mut out = Vec::new();
+    for (path, is_dir, _) in entries {
+        if is_dir || !crate::texmap::is_image_name(&path) {
+            continue;
+        }
+        let absolute = if root.is_empty() {
+            path.clone()
+        } else {
+            format!("{root}/{path}")
+        };
+        out.push(crate::texmap::Candidate {
+            label: path.rsplit('/').next().unwrap_or(&path).to_string(),
+            path: absolute,
+        });
+    }
+    out.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
+    Ok(out)
 }
 
 fn preview(host: &Host, args: &Value) -> Result<String, ToolError> {

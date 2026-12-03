@@ -29,6 +29,7 @@ mod fbx;
 mod gltf;
 mod pipe;
 mod rpc;
+mod texmap;
 mod tools;
 mod ui;
 mod util;

@@ -48,12 +48,14 @@ pub enum ButtonId {
     /// 骨骼线框开关（默认关，按下后画骨架）。
     Bones,
     Panel,
+    /// 贴图绑定面板（白模上色）。
+    Textures,
     ExportAir,
     ExportLoader,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 9] = [
+    pub const ALL: [ButtonId; 10] = [
         ButtonId::Import,
         ButtonId::Play,
         ButtonId::Loop,
@@ -61,9 +63,19 @@ impl ButtonId {
         ButtonId::NextAnim,
         ButtonId::Bones,
         ButtonId::Panel,
+        ButtonId::Textures,
         ButtonId::ExportAir,
         ButtonId::ExportLoader,
     ];
+}
+
+/// 贴图面板顶部的两个动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TexOp {
+    /// 按文件名把目录里的贴图匹配到材质上。
+    Auto,
+    /// 清掉全部绑定。
+    ClearAll,
 }
 
 /// 一次命中测试的结果。
@@ -74,6 +86,35 @@ pub enum Hit {
     Row(usize),
     /// AIR 导出模式菜单的第 `n` 项（0=bin，1=json，2=两者）。
     PopupItem(usize),
+    /// 贴图面板的第 `n` 行（选中该材质）。
+    TexRow(usize),
+    /// 贴图面板第 `n` 行的「选图」按钮。
+    TexPick(usize),
+    /// 贴图面板第 `n` 行的「清除」按钮。
+    TexClear(usize),
+    /// 贴图面板顶部动作。
+    TexOp(TexOp),
+}
+
+/// 贴图面板里的一行：材质 + 两个按钮。绘制与命中测试共用同一份矩形。
+#[derive(Debug, Clone, Copy)]
+pub struct TexRowLayout {
+    pub index: usize,
+    pub rect: Rect,
+    pub pick: Rect,
+    pub clear: Rect,
+}
+
+/// 贴图面板的内容（材质名 + 当前贴图状态）。
+#[derive(Debug, Clone, Copy)]
+pub struct TexView<'a> {
+    pub open: bool,
+    pub selected: Option<usize>,
+    pub scroll: usize,
+    /// `(材质名, 贴图状态文本)`，下标与 `AirDoc::materials` 对齐。
+    pub rows: &'a [(String, String)],
+    /// 面板底部说明（绑定条数 / 自动保存位置）。空串表示不显示。
+    pub footer: &'a str,
 }
 
 /// 面板里一屏能显示的内容。
@@ -98,6 +139,7 @@ pub struct LayoutInput<'a> {
     pub show_bones: bool,
     pub has_asset: bool,
     pub panel: PanelView<'a>,
+    pub tex: TexView<'a>,
     pub popup: bool,
     pub status: &'a str,
     pub status_bad: bool,
@@ -121,6 +163,14 @@ pub struct Layout {
     pub rows: Vec<(usize, Rect, String)>,
     pub visible_rows: usize,
     pub panel_footer: Option<String>,
+    /// 贴图面板：整块矩形 / 标题栏 / 顶部动作 / 材质行 / 底部说明。
+    pub tex_panel: Option<Rect>,
+    pub tex_header: Option<Rect>,
+    pub tex_title: String,
+    pub tex_ops: Vec<(TexOp, Rect, String)>,
+    pub tex_rows: Vec<TexRowLayout>,
+    pub tex_visible_rows: usize,
+    pub tex_footer: Option<String>,
     pub popup: Option<Rect>,
     pub popup_items: Vec<Rect>,
     pub status: Option<Rect>,
@@ -190,6 +240,7 @@ fn label_of(id: ButtonId, input: &LayoutInput) -> &'static str {
                 "目录 ▼"
             }
         }
+        ButtonId::Textures => "贴图",
         ButtonId::ExportAir => "导出 AIR",
         ButtonId::ExportLoader => "导出 .rs",
     }
@@ -313,6 +364,101 @@ impl Layout {
             (None, Vec::new())
         };
 
+        // ---- 贴图绑定面板 ----
+        //
+        // 放右侧而不是左侧：工作区目录面板在左边，两个面板同时开着时互不遮挡。
+        // 窗口太窄时按 0.92 宽度收口，但右侧对齐，保证右下角的按钮始终可点。
+        let tex_total = input.tex.rows.len();
+        let (tex_panel, tex_header, tex_ops, tex_rows, tex_visible_rows, tex_footer, tex_title) =
+            if input.tex.open {
+                let tex_w = (380.0 * scale).min(width * 0.92);
+                let tex_h = ((height - toolbar_h) * 0.62).max(96.0);
+                let tex_x = (width - tex_w).max(0.0);
+                let panel = Rect::new(tex_x, toolbar_h, tex_w, tex_h);
+                let header_h = 30.0 * scale;
+                let header = Rect::new(tex_x, toolbar_h, tex_w, header_h);
+
+                let gap = 6.0 * scale;
+                let ops_h = 34.0 * scale;
+                let ops_y = toolbar_h + header_h;
+                let btn_w = ((tex_w - gap * 3.0) / 2.0).max(24.0);
+                let btn_h = (ops_h - gap).max(16.0);
+                let ops = vec![
+                    (
+                        TexOp::Auto,
+                        Rect::new(tex_x + gap, ops_y + gap * 0.5, btn_w, btn_h),
+                        "自动匹配".to_string(),
+                    ),
+                    (
+                        TexOp::ClearAll,
+                        Rect::new(
+                            tex_x + gap * 2.0 + btn_w,
+                            ops_y + gap * 0.5,
+                            btn_w,
+                            btn_h,
+                        ),
+                        "全部清除".to_string(),
+                    ),
+                ];
+
+                let body_top = toolbar_h + header_h + ops_h;
+                let footer_h = 22.0 * scale;
+                let row_h = 34.0 * scale;
+                let body_h = (tex_h - header_h - ops_h - footer_h).max(0.0);
+                let visible = ((body_h / row_h).floor() as usize).max(0);
+                let start = input.tex.scroll.min(tex_total);
+                let pick_w = 50.0 * scale;
+                let clear_w = 50.0 * scale;
+                let mut tex_rows: Vec<TexRowLayout> = Vec::new();
+                for slot in 0..visible {
+                    let index = start + slot;
+                    if index >= tex_total {
+                        break;
+                    }
+                    let rect = Rect::new(tex_x, body_top + slot as f32 * row_h, tex_w, row_h);
+                    let inner_h = (row_h - 8.0 * scale).max(14.0);
+                    let btn_y = rect.y + (row_h - inner_h) * 0.5;
+                    let clear = Rect::new(
+                        rect.x + tex_w - gap - clear_w,
+                        btn_y,
+                        clear_w,
+                        inner_h,
+                    );
+                    let pick = Rect::new(clear.x - gap - pick_w, btn_y, pick_w, inner_h);
+                    tex_rows.push(TexRowLayout {
+                        index,
+                        rect,
+                        pick,
+                        clear,
+                    });
+                }
+                let title = format!("贴图绑定 · {tex_total} 个材质");
+                let footer = if input.tex.footer.is_empty() {
+                    None
+                } else {
+                    Some(input.tex.footer.to_string())
+                };
+                (
+                    Some(panel),
+                    Some(header),
+                    ops,
+                    tex_rows,
+                    visible,
+                    footer,
+                    title,
+                )
+            } else {
+                (
+                    None,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    0,
+                    None,
+                    String::new(),
+                )
+            };
+
         // ---- 状态提示 / 空场景提示 / 时间轴说明 ----
         let status = if input.status.is_empty() {
             None
@@ -358,6 +504,13 @@ impl Layout {
             rows,
             visible_rows,
             panel_footer,
+            tex_panel,
+            tex_header,
+            tex_title,
+            tex_ops,
+            tex_rows,
+            tex_visible_rows,
+            tex_footer,
             popup,
             popup_items,
             status,
@@ -394,6 +547,23 @@ impl Layout {
                 return Some(Hit::Button(*id));
             }
         }
+        // 贴图面板压在工作区面板上面：先判它，否则两个面板重叠时右侧的按钮点不到。
+        for (op, rect, _) in &self.tex_ops {
+            if rect.contains(x, y) {
+                return Some(Hit::TexOp(*op));
+            }
+        }
+        for row in &self.tex_rows {
+            if row.pick.contains(x, y) {
+                return Some(Hit::TexPick(row.index));
+            }
+            if row.clear.contains(x, y) {
+                return Some(Hit::TexClear(row.index));
+            }
+            if row.rect.contains(x, y) {
+                return Some(Hit::TexRow(row.index));
+            }
+        }
         for (index, rect, _) in &self.rows {
             if rect.contains(x, y) {
                 return Some(Hit::Row(*index));
@@ -405,6 +575,7 @@ impl Layout {
     /// 面板矩形是否覆盖某点：滚轮与「点空白处收起菜单」要用。
     pub fn panel_covers(&self, x: f32, y: f32) -> bool {
         self.panel.map(|r| r.contains(x, y)).unwrap_or(false)
+            || self.tex_panel.map(|r| r.contains(x, y)).unwrap_or(false)
     }
 }
 
@@ -680,7 +851,9 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
     for (id, rect, text) in &layout.buttons {
         let pressed = layout.pressed == Some(Hit::Button(*id));
         let hovered = layout.hover == Some(Hit::Button(*id));
-        let accent = *id == ButtonId::Import || (*id == ButtonId::Bones && input.show_bones);
+        let accent = *id == ButtonId::Import
+            || (*id == ButtonId::Bones && input.show_bones)
+            || (*id == ButtonId::Textures && input.tex.open);
         let background = if pressed {
             BTN_PRESS
         } else if hovered {
@@ -769,6 +942,108 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
                 } else {
                     TEXT_DIM
                 },
+                false,
+            );
+        }
+        masks.push(panel);
+    }
+
+    // ---- 贴图绑定面板 ----
+    if let (Some(panel), Some(header)) = (layout.tex_panel, layout.tex_header) {
+        canvas.fill(panel, PANEL_BG);
+        canvas.fill(
+            Rect::new(panel.x, panel.y + panel.h - scale.max(1.0), panel.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        canvas.fill(header, ROW_CUR);
+        canvas.text(
+            font,
+            Rect::new(
+                header.x + 10.0 * scale,
+                header.y,
+                header.w - 20.0 * scale,
+                header.h,
+            ),
+            &layout.tex_title,
+            TEXT,
+            false,
+        );
+        for (op, rect, label) in &layout.tex_ops {
+            let pressed = layout.pressed == Some(Hit::TexOp(*op));
+            let hovered = layout.hover == Some(Hit::TexOp(*op));
+            let background = if pressed {
+                BTN_PRESS
+            } else if hovered {
+                BTN_HOVER
+            } else {
+                BTN_BG
+            };
+            canvas.fill(*rect, background);
+            canvas.text(small, *rect, label, TEXT, true);
+            masks.push(*rect);
+        }
+        for row in &layout.tex_rows {
+            let hovered = layout.hover == Some(Hit::TexRow(row.index));
+            let selected = input.tex.selected == Some(row.index);
+            if selected {
+                canvas.fill(row.rect, ROW_CUR);
+            } else if hovered {
+                canvas.fill(row.rect, ROW_HOVER);
+            }
+            if selected || hovered {
+                masks.push(row.rect);
+            }
+            let (name, status) = &input.tex.rows[row.index];
+            let left = row.rect.x + 10.0 * scale;
+            let right = (row.pick.x - 8.0 * scale).max(left);
+            // 材质名先占位、状态跟在后面；名字太长时状态会被挤没，这比两边都画一半好读。
+            let name_w = text_width(name, layout.small_px).min(right - left);
+            canvas.text(
+                small,
+                Rect::new(left, row.rect.y, name_w, row.rect.h),
+                name,
+                TEXT,
+                false,
+            );
+            let status_left = left + name_w + 8.0 * scale;
+            if status_left < right {
+                canvas.text(
+                    small,
+                    Rect::new(status_left, row.rect.y, right - status_left, row.rect.h),
+                    status,
+                    if selected { TEXT } else { TEXT_DIM },
+                    false,
+                );
+            }
+            for (rect, hit, label, accent) in [
+                (row.pick, Hit::TexPick(row.index), "选图", false),
+                (row.clear, Hit::TexClear(row.index), "清除", true),
+            ] {
+                let pressed = layout.pressed == Some(hit);
+                let hovered = layout.hover == Some(hit);
+                let background = if pressed {
+                    BTN_PRESS
+                } else if hovered {
+                    BTN_HOVER
+                } else {
+                    BTN_BG
+                };
+                canvas.fill(rect, background);
+                canvas.text(small, rect, label, if accent { TEXT_DIM } else { TEXT }, true);
+                masks.push(rect);
+            }
+        }
+        if let Some(footer) = &layout.tex_footer {
+            canvas.text(
+                small,
+                Rect::new(
+                    panel.x + 10.0 * scale,
+                    panel.y + panel.h - 20.0 * scale,
+                    panel.w - 20.0 * scale,
+                    16.0 * scale,
+                ),
+                footer,
+                TEXT_DIM,
                 false,
             );
         }
@@ -932,6 +1207,13 @@ mod tests {
                 labels,
             },
             popup: false,
+            tex: TexView {
+                open: false,
+                selected: None,
+                scroll: 0,
+                rows: &[],
+                footer: "",
+            },
             status: "",
             status_bad: false,
             timeline_info: "",
@@ -1075,5 +1357,83 @@ mod tests {
         assert!((text_width("导入", 20.0) - 40.0).abs() < 0.01);
         assert!(text_width("AIR", 20.0) < 40.0);
         assert_eq!(text_width("", 20.0), 0.0);
+    }
+
+    /// 贴图面板：行、两个按钮、顶部动作都要能命中，且互不重叠、不出界。
+    #[test]
+    fn texture_panel_hits_rows_and_buttons() {
+        let names = labels(0);
+        let rows: Vec<(String, String)> = vec![
+            ("皮肤".to_string(), "未贴图".to_string()),
+            ("头发".to_string(), "内置 hair".to_string()),
+        ];
+        let mut state = sample(&names, false);
+        state.tex = TexView {
+            open: true,
+            selected: Some(0),
+            scroll: 0,
+            rows: &rows,
+            footer: "0 条绑定",
+        };
+        let layout = Layout::compute(&state);
+        let panel = layout.tex_panel.expect("面板应展开");
+        assert!(panel.x + panel.w <= layout.width + 0.01);
+        assert!(panel.y >= layout.toolbar.h - 0.01);
+        assert_eq!(layout.tex_rows.len(), 2);
+
+        let row = layout.tex_rows[0];
+        assert_eq!(
+            layout.hit(row.rect.x + 2.0, row.rect.y + row.rect.h * 0.5),
+            Some(Hit::TexRow(0))
+        );
+        assert_eq!(
+            layout.hit(row.pick.x + 2.0, row.pick.y + 2.0),
+            Some(Hit::TexPick(0))
+        );
+        assert_eq!(
+            layout.hit(row.clear.x + 2.0, row.clear.y + 2.0),
+            Some(Hit::TexClear(0))
+        );
+        let auto = layout.tex_ops[0].1;
+        assert_eq!(layout.hit(auto.x + 2.0, auto.y + 2.0), Some(Hit::TexOp(TexOp::Auto)));
+
+        // 按钮不重叠、不越出行矩形；贴图面板压住的地方不能再被当成工作区行。
+        assert!(row.pick.x + row.pick.w <= row.clear.x);
+        assert!(row.clear.x + row.clear.w <= row.rect.x + row.rect.w);
+        assert!(layout.panel_covers(panel.x + 2.0, panel.y + panel.h - 4.0));
+    }
+
+    /// 面板开关与滚动：关掉不留矩形，滚动偏移按绝对下标生效。
+    #[test]
+    fn texture_panel_scrolls_and_hides_when_closed() {
+        let names = labels(0);
+        let many: Vec<(String, String)> = (0..40)
+            .map(|i| (format!("m{i}"), "未贴图".to_string()))
+            .collect();
+        let mut state = sample(&names, false);
+        state.tex = TexView {
+            open: true,
+            selected: None,
+            scroll: 12,
+            rows: &many,
+            footer: "",
+        };
+        let layout = Layout::compute(&state);
+        assert_eq!(layout.tex_rows[0].index, 12);
+        assert!(layout.tex_rows.len() < 40);
+        assert!(layout.tex_rows.len() <= layout.tex_visible_rows);
+
+        let mut closed = sample(&names, false);
+        closed.tex = TexView {
+            open: false,
+            selected: None,
+            scroll: 0,
+            rows: &many,
+            footer: "",
+        };
+        let layout = Layout::compute(&closed);
+        assert!(layout.tex_panel.is_none());
+        assert!(layout.tex_rows.is_empty());
+        assert!(layout.tex_ops.is_empty());
     }
 }

@@ -176,7 +176,12 @@ pub struct AirTexture {
     /// 素材来源：贴图槽名（`DiffuseColor` / `baseColorTexture`）或源文件路径。
     pub slot: String,
     /// 嗅探出的 MIME（`image/png`）；嗅探失败留空。
-    #[serde(skip_serializing_if = "String::is_empty")]
+    ///
+    /// 空串时序列化省略（免得 AIR 里到处是 `"mime_type": ""`），读回必须按空串
+    /// 兜底：`skip_serializing_if` 与 `default` 只写一半的话，一份「外部贴图已丢失、
+    /// 嗅探不出类型」的资产会在导出回读自检时判 `missing field mime_type`，
+    /// 表现为「这模型怎么都导不出来」。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub mime_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u32>,

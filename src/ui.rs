@@ -337,25 +337,38 @@ fn problems(doc: &AirDoc) -> Value {
 /// 二次确认，否则用户要确认两次。
 fn actions(rel: &str) -> Value {
     json!({
-        "type": "row",
+        "type": "group",
+        "title": "操作",
         "children": [
             {
-                "type": "button",
-                "label": "在 3D 视口中打开",
-                "action": { "command": CMD_OPEN_VIEWPORT, "args": { "path": rel } },
+                "type": "row",
+                "children": [
+                    {
+                        "type": "button",
+                        "label": "在 3D 视口中打开",
+                        "action": { "command": CMD_OPEN_VIEWPORT, "args": { "path": rel } },
+                    },
+                    {
+                        "type": "button",
+                        "label": "导出 AIR",
+                        "action": { "command": CMD_EXPORT_ASSET, "args": { "path": rel } },
+                    },
+                    {
+                        "type": "button",
+                        "label": "导出引擎加载器",
+                        "action": {
+                            "command": CMD_EXPORT_LOADER,
+                            "args": { "out": "src/air_loader.rs" },
+                        },
+                    },
+                ],
             },
+            // 白模上色只能交互完成（挑图、拖放），面板里给一行指路，而不是做一个
+            // 只能填路径、看不见效果的「贴图路径」输入框。
             {
-                "type": "button",
-                "label": "导出 AIR",
-                "action": { "command": CMD_EXPORT_ASSET, "args": { "path": rel } },
-            },
-            {
-                "type": "button",
-                "label": "导出引擎加载器",
-                "action": {
-                    "command": CMD_EXPORT_LOADER,
-                    "args": { "out": "src/air_loader.rs" },
-                },
+                "type": "text",
+                "value": "白模套贴图：在 3D 视口里点工具条「贴图」，选图 / 拖入图片 / 按文件名自动匹配；\
+                          绑定自动存为同目录的 <资产>.texmap.json，导出 AIR 时自动套用（内嵌为 base64）。",
             },
         ],
     })
