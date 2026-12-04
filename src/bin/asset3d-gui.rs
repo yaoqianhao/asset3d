@@ -516,6 +516,8 @@ fn main() {
         tex_rows: Vec::new(),
         rename: None,
         tex_pick: None,
+        tex_mesh: 0,
+        mesh_bounds: Vec::new(),
         tex_note: String::new(),
         status: String::new(),
         status_bad: false,
@@ -697,6 +699,10 @@ struct ViewportApp {
     rename: Option<RenameState>,
     /// 「选图」下拉菜单（`None` = 没打开）。
     tex_pick: Option<TexPickState>,
+    /// 当前编辑哪个网格（按 mesh 分组后，面板只显示这一个网格的槽位）。
+    tex_mesh: usize,
+    /// 每个网格的世界空间包围盒，用来在预览里画「正在编辑」的高亮框。
+    mesh_bounds: Vec<(usize, [f32; 3], [f32; 3])>,
     /// 面板底部的一行结果（自动匹配结果 / 读不到的贴图）。
     tex_note: String,
     /// 状态条文字。导出结果、载入失败都写这里——视口没有别的输出窗口。
@@ -788,9 +794,12 @@ impl ViewportApp {
         self.tex_pick = None;
         self.tex_scroll = 0;
         self.tex_note.clear();
+        // 换资产后从第一个网格开始编辑：旧的 mesh 下标可能已经越界。
+        self.tex_mesh = 0;
         if let Some(gfx) = &mut self.gfx {
             gfx.set_scene(&scene);
         }
+        self.apply_mesh_bounds(&scene);
         // `Rig` 只在载入时算一次绑定姿态与轨道，播放期间复用：每帧重建它等于把
         // 整个节点树复制一遍，60fps 下白给。
         let rig = scene.rig.take();
@@ -1414,7 +1423,76 @@ impl ViewportApp {
         (display, report)
     }
 
-    /// 用「给定文档 + 绑定」建场景。读不到的贴图只记一行，不让整次重建失败。
+    /// 记住每个网格的世界包围盒，并把「正在编辑」的高亮框刷到当前网格上。
+    fn apply_mesh_bounds(&mut self, scene: &scene::Scene) {
+        self.mesh_bounds = scene
+            .mesh_bounds
+            .iter()
+            .map(|(mesh, min, max)| (*mesh, min.to_array(), max.to_array()))
+            .collect();
+        let count = self.mesh_count();
+        if count > 0 {
+            self.tex_mesh = self.tex_mesh.min(count - 1);
+        } else {
+            self.tex_mesh = 0;
+        }
+        self.update_highlight();
+    }
+
+    /// 当前网格数（没有资产时为 0）。
+    fn mesh_count(&self) -> usize {
+        self.doc.as_ref().map(|doc| doc.meshes.len()).unwrap_or(0)
+    }
+
+    /// 把高亮框移到 `tex_mesh` 上：预览里那一圈橙线就是「正在编辑的部件」。
+    fn update_highlight(&mut self) {
+        let bounds = self
+            .mesh_bounds
+            .iter()
+            .find(|(mesh, _, _)| *mesh == self.tex_mesh)
+            .map(|(_, min, max)| (*min, *max));
+        if let Some(gfx) = &mut self.gfx {
+            gfx.set_selection_box(bounds);
+        }
+        self.redraw();
+    }
+
+    /// 切换编辑的网格：面板只显示它的槽位，预览高亮跟着走。
+    fn cycle_mesh(&mut self, delta: isize) {
+        let count = self.mesh_count();
+        if count == 0 {
+            return;
+        }
+        let current = self.tex_mesh.min(count - 1) as isize;
+        let next = (current + delta).rem_euclid(count as isize) as usize;
+        if next == self.tex_mesh {
+            return;
+        }
+        self.tex_mesh = next;
+        self.tex_selected = None;
+        self.tex_scroll = 0;
+        self.tex_note = format!("正在编辑网格「{}」", self.mesh_label());
+        self.update_highlight();
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 当前编辑的网格名（空名用 `#下标` 兜底）。
+    fn mesh_label(&self) -> String {
+        self.doc
+            .as_ref()
+            .and_then(|doc| doc.meshes.get(self.tex_mesh))
+            .map(|mesh| {
+                if mesh.name.trim().is_empty() {
+                    format!("#{}", self.tex_mesh)
+                } else {
+                    mesh.name.clone()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+
     fn scene_from(
         doc: &air::AirDoc,
         bindings: &texmap::Bindings,
@@ -1452,6 +1530,7 @@ impl ViewportApp {
         if let Some(gfx) = &mut self.gfx {
             gfx.set_scene(&scene);
         }
+        self.apply_mesh_bounds(&scene);
         if let Some(rig) = &rig {
             if let Some(gfx) = &mut self.gfx {
                 gfx.set_skeleton(rig.bone_lines(), rig.joint_points());
@@ -1801,7 +1880,10 @@ impl ViewportApp {
         };
         let mut rows: Vec<(String, String)> = Vec::new();
         let mut ids: Vec<(TexTarget, texmap::Slot)> = Vec::new();
-        for part in parts::parts_of(doc) {
+        for part in parts::parts_of(doc)
+            .into_iter()
+            .filter(|part| part.mesh == self.tex_mesh)
+        {
             let material = part.material.map(|index| index as usize);
             let material_ref = material.and_then(|index| doc.materials.get(index));
             let name = if part.label.trim().is_empty() {
@@ -2167,6 +2249,13 @@ impl ViewportApp {
                         "跳过内置贴图绑定（未设置 ASSET3D_GUI_SELFTEST_BUILTIN）".to_string(),
                     );
                 }
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_MESH").is_some() {
+                    self.selftest_mesh_switch();
+                } else {
+                    self.selftest_note(
+                        "跳过网格切换（未设置 ASSET3D_GUI_SELFTEST_MESH）".to_string(),
+                    );
+                }
             }
             6 => self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportAir)),
             7 => {
@@ -2199,10 +2288,12 @@ impl ViewportApp {
                     .unwrap_or(0);
                 // 行的总数来自 `texture_rows`（部件 × 槽位）；布局里只有可见行，
                 // 拿可见行对比总数会在材质多到需要滚动时误报。
+                // 行按 mesh 分组：面板只显示当前网格的部件行，总数 = 它的材质段 × 7。
                 let parts = self
                     .doc
                     .as_ref()
-                    .map(|doc| parts::parts_of(doc).len())
+                    .and_then(|doc| doc.meshes.get(self.tex_mesh))
+                    .map(|mesh| mesh.material_parts.len().max(1))
                     .unwrap_or(0);
                 let total = self.tex_rows.len();
                 let expected = parts * texmap::Slot::ALL.len();
@@ -2213,7 +2304,7 @@ impl ViewportApp {
                     }
                 }
                 self.selftest_note(format!(
-                    "贴图面板 open={} 可见行={visible} 总行={total} 部件={parts}（ok={ok}）",
+                    "贴图面板 open={} 可见行={visible} 总行={total} 当前网格部件={parts}（ok={ok}）",
                     self.tex_open
                 ));
                 self.selftest_shot("03-texture-panel");
@@ -2227,6 +2318,50 @@ impl ViewportApp {
             }
             _ => self.selftest_finish(),
         }
+    }
+
+    /// 自测里的网格切换：切到下一个网格后，面板行与高亮框都要跟着换。
+    fn selftest_mesh_switch(&mut self) {
+        let count = self.mesh_count();
+        if count < 2 {
+            self.selftest_note(format!("网格切换跳过：只有 {count} 个网格"));
+            return;
+        }
+        let before = self.tex_mesh;
+        let before_rows = self.tex_rows.len();
+        self.cycle_mesh(1);
+        // 行表是在 `refresh_ui` 里随布局一起更新的；不主动刷一次，这里读到的还是
+        // 切换前的行（无人值守没有「下一帧重绘」可等）。
+        self.refresh_ui();
+        let after = self.tex_mesh;
+        let after_rows = self.tex_rows.len();
+        let has_bounds = self
+            .mesh_bounds
+            .iter()
+            .any(|(mesh, _, _)| *mesh == after);
+        // 行要跟着网格换：新网格的行数 = 它的材质段 × 7，且指向的 mesh 已切换。
+        let row_targets_ok = self.tex_rows.iter().all(|(target, _)| target.mesh == after);
+        let expected = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.meshes.get(after))
+            .map(|mesh| mesh.material_parts.len().max(1) * texmap::Slot::ALL.len())
+            .unwrap_or(0);
+        let ok = after != before
+            && after_rows == expected
+            && after_rows > 0
+            && row_targets_ok
+            && has_bounds;
+        let _ = before_rows;
+        if !ok {
+            if let Some(selftest) = self.selftest.as_mut() {
+                selftest.failed = true;
+            }
+        }
+        self.selftest_note(format!(
+            "网格切换：{before} → {after}（共 {count}），行数 {after_rows}，高亮框数据={has_bounds}（ok={ok}）"
+        ));
+        self.selftest_shot("02b-mesh-switch");
     }
 
     /// 自测里的内置贴图绑定：把最后一张贴图绑到第一行，验证「不读磁盘也能绑」。
@@ -2673,6 +2808,24 @@ impl ViewportApp {
         let tex_rows = self.texture_rows();
         let tex_footer = self.texture_footer();
         let (tex_labels, tex_ids) = tex_rows;
+        // 网格选择条与视口顶部提示都要用到当前网格名。
+        let mesh_name = self.mesh_label();
+        let edit_hint = if self.tex_open {
+            self.doc
+                .as_ref()
+                .and_then(|doc| doc.meshes.get(self.tex_mesh))
+                .map(|mesh| {
+                    let triangles: u32 = mesh
+                        .material_parts
+                        .iter()
+                        .map(|part| part.triangle_count)
+                        .sum();
+                    format!("正在编辑：{}（{} 三角形）", mesh_name, triangles)
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         // 重命名框的标题/内容要活到 `input` 用完，先落到局部变量里。
         let rename_title = self.rename.as_ref().map(|state| state.title());
         let rename_buffer = self.rename.as_ref().map(|state| state.buffer.clone());
@@ -2709,6 +2862,9 @@ impl ViewportApp {
                 selected: self.tex_selected,
                 scroll: self.tex_scroll,
                 rows: &tex_labels,
+                mesh_name: &mesh_name,
+                mesh_index: self.tex_mesh,
+                mesh_count: self.mesh_count(),
                 footer: &tex_footer,
             },
             popup: self.popup_open,
@@ -2717,6 +2873,7 @@ impl ViewportApp {
             timeline_info: &timeline_info,
             rename: rename_view,
             pick: pick_view,
+            edit_hint: &edit_hint,
             hover: self.hover,
             pressed: self.pressed,
         };
@@ -2863,6 +3020,8 @@ impl ViewportApp {
             }
             ui::Hit::TexPick(index) => self.pick_texture(index),
             ui::Hit::PickItem(index) => self.apply_pick_item(index),
+            ui::Hit::TexMeshPrev => self.cycle_mesh(-1),
+            ui::Hit::TexMeshNext => self.cycle_mesh(1),
             ui::Hit::TexClear(index) => self.clear_texture(index),
             ui::Hit::TexOp(ui::TexOp::Auto) => self.auto_match_textures(),
             ui::Hit::TexOp(ui::TexOp::ClearAll) => self.clear_all_textures(),

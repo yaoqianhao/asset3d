@@ -103,6 +103,9 @@ pub enum Hit {
     TexOp(TexOp),
     /// 贴图来源菜单的第 `n` 项：前 `n < 内置数` 项是资产自带贴图，最后一项是「从文件…」。
     PickItem(usize),
+    /// 贴图面板顶部的网格选择：上一个 / 下一个。
+    TexMeshPrev,
+    TexMeshNext,
 }
 
 /// 贴图面板里的一行：材质 + 两个按钮。绘制与命中测试共用同一份矩形。
@@ -114,14 +117,18 @@ pub struct TexRowLayout {
     pub clear: Rect,
 }
 
-/// 贴图面板的内容（材质名 + 当前贴图状态）。
+/// 贴图面板的内容（部件名 + 当前贴图状态）。
 #[derive(Debug, Clone, Copy)]
 pub struct TexView<'a> {
     pub open: bool,
     pub selected: Option<usize>,
     pub scroll: usize,
-    /// `(材质名, 贴图状态文本)`，下标与 `AirDoc::materials` 对齐。
+    /// `(部件名, 贴图状态文本)`，下标与 `AirDoc::meshes` 对齐（只含当前选中的网格）。
     pub rows: &'a [(String, String)],
+    /// 当前编辑的网格：名字 / 序号 / 总数，面板顶部显示「名称 (i/n)」。
+    pub mesh_name: &'a str,
+    pub mesh_index: usize,
+    pub mesh_count: usize,
     /// 面板底部说明（绑定条数 / 自动保存位置）。空串表示不显示。
     pub footer: &'a str,
 }
@@ -172,6 +179,8 @@ pub struct LayoutInput<'a> {
     pub rename: Option<RenameView<'a>>,
     /// 贴图来源菜单；`None` 表示没打开。
     pub pick: Option<PickView<'a>>,
+    /// 视口左上角的一行提示（「正在编辑：xxx」）；空串不画。
+    pub edit_hint: &'a str,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
 }
@@ -196,6 +205,11 @@ pub struct Layout {
     pub tex_header: Option<Rect>,
     pub tex_title: String,
     pub tex_ops: Vec<(TexOp, Rect, String)>,
+    /// 网格选择条：上一件 / 名字 / 下一件。
+    pub tex_mesh_prev: Option<Rect>,
+    pub tex_mesh_next: Option<Rect>,
+    pub tex_mesh_label: Option<Rect>,
+    pub tex_mesh_text: String,
     pub tex_rows: Vec<TexRowLayout>,
     pub tex_visible_rows: usize,
     pub tex_footer: Option<String>,
@@ -401,8 +415,16 @@ impl Layout {
         // 放右侧而不是左侧：工作区目录面板在左边，两个面板同时开着时互不遮挡。
         // 窗口太窄时按 0.92 宽度收口，但右侧对齐，保证右下角的按钮始终可点。
         let tex_total = input.tex.rows.len();
-        let (tex_panel, tex_header, tex_ops, tex_rows, tex_visible_rows, tex_footer, tex_title) =
-            if input.tex.open {
+        let (
+            tex_panel,
+            tex_header,
+            tex_ops,
+            (tex_mesh_prev, tex_mesh_next, tex_mesh_label, tex_mesh_text),
+            tex_rows,
+            tex_visible_rows,
+            tex_footer,
+            tex_title,
+        ) = if input.tex.open {
                 let tex_w = (380.0 * scale).min(width * 0.92);
                 let tex_h = ((height - toolbar_h) * 0.62).max(96.0);
                 let tex_x = (width - tex_w).max(0.0);
@@ -442,10 +464,38 @@ impl Layout {
                     ),
                 ];
 
-                let body_top = toolbar_h + header_h + ops_h;
+                // ---- 网格选择条：按 mesh 分组，一次只看/只编辑一个网格 ----
+                let selector_h = 30.0 * scale;
+                let sel_y = toolbar_h + header_h + ops_h;
+                let nav_w = 30.0 * scale;
+                let mesh_prev = Rect::new(tex_x + gap, sel_y + gap * 0.5, nav_w, selector_h - gap);
+                let mesh_next = Rect::new(
+                    tex_x + tex_w - gap - nav_w,
+                    sel_y + gap * 0.5,
+                    nav_w,
+                    selector_h - gap,
+                );
+                let mesh_label = Rect::new(
+                    mesh_prev.x + nav_w + gap * 0.5,
+                    sel_y + gap * 0.5,
+                    (mesh_next.x - mesh_prev.x - nav_w - gap).max(24.0),
+                    selector_h - gap,
+                );
+                let mesh_text = if input.tex.mesh_count == 0 {
+                    "没有网格".to_string()
+                } else {
+                    format!(
+                        "网格 {}（{}/{}）",
+                        input.tex.mesh_name,
+                        input.tex.mesh_index + 1,
+                        input.tex.mesh_count
+                    )
+                };
+
+                let body_top = sel_y + selector_h;
                 let footer_h = 22.0 * scale;
                 let row_h = 34.0 * scale;
-                let body_h = (tex_h - header_h - ops_h - footer_h).max(0.0);
+                let body_h = (tex_h - header_h - ops_h - selector_h - footer_h).max(0.0);
                 let visible = ((body_h / row_h).floor() as usize).max(0);
                 let start = input.tex.scroll.min(tex_total);
                 let pick_w = 50.0 * scale;
@@ -484,6 +534,7 @@ impl Layout {
                     Some(panel),
                     Some(header),
                     ops,
+                    (Some(mesh_prev), Some(mesh_next), Some(mesh_label), mesh_text),
                     tex_rows,
                     visible,
                     footer,
@@ -494,6 +545,7 @@ impl Layout {
                     None,
                     None,
                     Vec::new(),
+                    (None, None, None, String::new()),
                     Vec::new(),
                     0,
                     None,
@@ -578,6 +630,10 @@ impl Layout {
             tex_header,
             tex_title,
             tex_ops,
+            tex_mesh_prev,
+            tex_mesh_next,
+            tex_mesh_label,
+            tex_mesh_text,
             tex_rows,
             tex_visible_rows,
             tex_footer,
@@ -632,6 +688,16 @@ impl Layout {
             }
         }
         // 贴图面板压在工作区面板上面：先判它，否则两个面板重叠时右侧的按钮点不到。
+        if let Some(prev) = self.tex_mesh_prev {
+            if prev.contains(x, y) {
+                return Some(Hit::TexMeshPrev);
+            }
+        }
+        if let Some(next) = self.tex_mesh_next {
+            if next.contains(x, y) {
+                return Some(Hit::TexMeshNext);
+            }
+        }
         for (op, rect, _) in &self.tex_ops {
             if rect.contains(x, y) {
                 return Some(Hit::TexOp(*op));
@@ -1066,6 +1132,22 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
             canvas.text(small, *rect, label, TEXT, true);
             masks.push(*rect);
         }
+        // 网格选择条：◀ 名字（i/n） ▶。按 mesh 分组后，面板一次只显示一个网格。
+        if let Some(prev) = layout.tex_mesh_prev {
+            let hovered = layout.hover == Some(Hit::TexMeshPrev);
+            canvas.fill(prev, if hovered { BTN_HOVER } else { BTN_BG });
+            canvas.text(small, prev, "◀", TEXT, true);
+            masks.push(prev);
+        }
+        if let Some(next) = layout.tex_mesh_next {
+            let hovered = layout.hover == Some(Hit::TexMeshNext);
+            canvas.fill(next, if hovered { BTN_HOVER } else { BTN_BG });
+            canvas.text(small, next, "▶", TEXT, true);
+            masks.push(next);
+        }
+        if let Some(label) = layout.tex_mesh_label {
+            canvas.text(small, label, &layout.tex_mesh_text, TEXT, true);
+        }
         for row in &layout.tex_rows {
             let hovered = layout.hover == Some(Hit::TexRow(row.index));
             let selected = input.tex.selected == Some(row.index);
@@ -1247,6 +1329,32 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(hint);
     }
 
+    // ---- 正在编辑的部件提示（视口顶部居中）----
+    if !input.edit_hint.is_empty() {
+        let view_w = input.width as f32;
+        let w = (text_width(input.edit_hint, layout.small_px) + 24.0 * scale).min(view_w * 0.8);
+        let rect = Rect::new(
+            (view_w - w) * 0.5,
+            layout.toolbar.h + 8.0 * scale,
+            w,
+            24.0 * scale,
+        );
+        canvas.fill(rect, STATUS_BG);
+        canvas.text(
+            small,
+            Rect::new(
+                rect.x + 10.0 * scale,
+                rect.y,
+                rect.w - 14.0 * scale,
+                rect.h,
+            ),
+            input.edit_hint,
+            TEXT,
+            false,
+        );
+        masks.push(rect);
+    }
+
     // ---- 重命名输入框（模态，画在最上层）----
     if let Some(rename) = &input.rename {
         let view_w = input.width as f32;
@@ -1388,6 +1496,9 @@ mod tests {
                 selected: None,
                 scroll: 0,
                 rows: &[],
+                mesh_name: "",
+                mesh_index: 0,
+                mesh_count: 0,
                 footer: "",
             },
             status: "",
@@ -1395,6 +1506,7 @@ mod tests {
             timeline_info: "",
             rename: None,
             pick: None,
+            edit_hint: "",
             hover: None,
             pressed: None,
         }
@@ -1551,6 +1663,9 @@ mod tests {
             selected: Some(0),
             scroll: 0,
             rows: &rows,
+            mesh_name: "body",
+            mesh_index: 0,
+            mesh_count: 1,
             footer: "0 条绑定",
         };
         let layout = Layout::compute(&state);
@@ -1594,6 +1709,9 @@ mod tests {
             selected: None,
             scroll: 12,
             rows: &many,
+            mesh_name: "body",
+            mesh_index: 0,
+            mesh_count: 1,
             footer: "",
         };
         let layout = Layout::compute(&state);
@@ -1607,6 +1725,9 @@ mod tests {
             selected: None,
             scroll: 0,
             rows: &many,
+            mesh_name: "",
+            mesh_index: 0,
+            mesh_count: 0,
             footer: "",
         };
         let layout = Layout::compute(&closed);

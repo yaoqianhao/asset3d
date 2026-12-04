@@ -122,6 +122,9 @@ pub struct Scene {
     pub vertices: Vec<Vertex>,
     pub indices: Vec<u32>,
     pub parts: Vec<ScenePart>,
+    /// 每个网格在世界空间的包围盒 `(mesh 下标, min, max)`：贴图面板切到某个部件时，
+    /// 视口用它画一个高亮框，指明「正在编辑的是哪一块」。
+    pub mesh_bounds: Vec<(usize, Vec3, Vec3)>,
     /// 蒙皮矩阵：`jointWorld × inverseBindMatrix`，列主序。顶点里的 `joints[i]`
     /// 就是这个数组的下标；非蒙皮场景为空。
     pub joint_matrices: Vec<[f32; 16]>,
@@ -216,6 +219,7 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices: Vec<u32> = Vec::new();
     let mut parts: Vec<ScenePart> = Vec::new();
+    let mut mesh_bounds: Vec<(usize, Vec3, Vec3)> = Vec::new();
     let mut notes: Vec<String> = Vec::new();
     let mut mesh_count = 0usize;
     // 贴图按文档内索引缓存：同一张贴图被 20 个材质引用时只解码一次。
@@ -258,6 +262,9 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
             }
         };
         let base = vertices.len() as u32;
+        // 这个网格自己的世界空间包围盒（高亮框用），与全局取景盒分开累计。
+        let mut mesh_min = Vec3::splat(f32::INFINITY);
+        let mut mesh_max = Vec3::splat(f32::NEG_INFINITY);
         // ---- 这个网格能不能蒙皮 ----
         // 条件：节点挂了 skin、skin 存在、mesh 的 joints/weights 与顶点数一一对应。
         // 任一不满足就退回「烘世界矩阵」的老路——宁可不蒙皮，也不要画出塌成一团
@@ -356,6 +363,8 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
             };
             min = min.min(bound_pos);
             max = max.max(bound_pos);
+            mesh_min = mesh_min.min(bound_pos);
+            mesh_max = mesh_max.max(bound_pos);
             vertices.push(Vertex {
                 // 蒙皮顶点留在 mesh 局部空间：着色器用关节矩阵把它算到世界，
                 // 变形才发生在 GPU 上。非蒙皮顶点直接把世界位置烘进去。
@@ -436,6 +445,9 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
                 &mut parts,
             );
         }
+        if mesh_min.is_finite() && mesh_max.is_finite() {
+            mesh_bounds.push((mesh_index as usize, mesh_min, mesh_max));
+        }
         mesh_count += 1;
     }
 
@@ -463,6 +475,7 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
         vertices,
         indices,
         parts,
+        mesh_bounds,
         joint_matrices,
         skinned_vertex_count,
         center,
@@ -1100,6 +1113,7 @@ pub fn reference_grid() -> Scene {
         vertices,
         indices: Vec::new(),
         parts: Vec::new(),
+        mesh_bounds: Vec::new(),
         // 地板不蒙皮：关节表空，顶点权重全零，着色器走静态路径。
         joint_matrices: Vec::new(),
         skinned_vertex_count: 0,

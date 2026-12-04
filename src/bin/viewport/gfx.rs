@@ -206,6 +206,8 @@ pub struct Gfx {
     /// 包在身体里，不穿透就永远看不见，那这个功能等于没做。
     skeleton_pipeline: wgpu::RenderPipeline,
     skeleton: Option<SkeletonLines>,
+    /// 「正在编辑的部件」高亮框：12 条边，世界坐标，线框画法。
+    selection_box: Option<(wgpu::Buffer, u32)>,
     skeleton_visible: bool,
     /// 时间轴覆盖层管线与常驻缓冲。
     timeline_pipeline: wgpu::RenderPipeline,
@@ -839,6 +841,7 @@ impl Gfx {
             grid_vertex_count,
             skeleton_pipeline,
             skeleton: None,
+            selection_box: None,
             skeleton_visible: false,
             timeline_pipeline,
             timeline: Timeline {
@@ -1085,6 +1088,62 @@ impl Gfx {
 
     pub fn set_skeleton_visible(&mut self, visible: bool) {
         self.skeleton_visible = visible;
+    }
+
+    /// 高亮「正在编辑的部件」：传世界空间 AABB，画一个橙色线框；`None` 清掉。
+    ///
+    /// 框用骨骼线框同一条管线（深度比较 `Always`）：部件可能被别的几何挡住，
+    /// 按深度走就看不见框了，而「指明正在编辑哪一块」正需要它一直可见。
+    pub fn set_selection_box(&mut self, bounds: Option<([f32; 3], [f32; 3])>) {
+        let Some((min, max)) = bounds else {
+            self.selection_box = None;
+            return;
+        };
+        let (min, max) = (Vec3::from_array(min), Vec3::from_array(max));
+        let corners = [
+            Vec3::new(min.x, min.y, min.z),
+            Vec3::new(max.x, min.y, min.z),
+            Vec3::new(min.x, max.y, min.z),
+            Vec3::new(max.x, max.y, min.z),
+            Vec3::new(min.x, min.y, max.z),
+            Vec3::new(max.x, min.y, max.z),
+            Vec3::new(min.x, max.y, max.z),
+            Vec3::new(max.x, max.y, max.z),
+        ];
+        const EDGES: [(usize, usize); 12] = [
+            (0, 1),
+            (1, 3),
+            (3, 2),
+            (2, 0),
+            (4, 5),
+            (5, 7),
+            (7, 6),
+            (6, 4),
+            (0, 4),
+            (1, 5),
+            (2, 6),
+            (3, 7),
+        ];
+        const COLOR: [f32; 3] = [1.0, 0.58, 0.18];
+        let mut vertices = Vec::with_capacity(EDGES.len() * 2);
+        for (a, b) in EDGES {
+            vertices.push(GridVertex {
+                pos: corners[a].to_array(),
+                color: COLOR,
+            });
+            vertices.push(GridVertex {
+                pos: corners[b].to_array(),
+                color: COLOR,
+            });
+        }
+        let buffer = self
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("asset3d-viewport-selection-box"),
+                contents: bytemuck::cast_slice(&vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+        self.selection_box = Some((buffer, vertices.len() as u32));
     }
 
     /// 每帧改写蒙皮矩阵。长度必须先核对：`bone_capacity` 是建缓冲时的槽位数，
@@ -1356,6 +1415,13 @@ impl Gfx {
                         pass.draw(0..skeleton.capacity as u32, 0..1);
                     }
                 }
+            }
+            // 正在编辑的部件：橙色 AABB 线框，浮在所有几何之上。
+            if let Some((buffer, count)) = &self.selection_box {
+                pass.set_pipeline(&self.skeleton_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_vertex_buffer(0, buffer.slice(..));
+                pass.draw(0..*count, 0..1);
             }
             // 时间轴不在这里画：覆盖层的管线没有深度模板状态，而这一段 pass 带了
             // `Depth32Float`——wgpu 要求两者必须一致。与其给它挂一份用不到的深度
