@@ -101,6 +101,8 @@ pub enum Hit {
     TexClear(usize),
     /// 贴图面板顶部动作。
     TexOp(TexOp),
+    /// 贴图来源菜单的第 `n` 项：前 `n < 内置数` 项是资产自带贴图，最后一项是「从文件…」。
+    PickItem(usize),
 }
 
 /// 贴图面板里的一行：材质 + 两个按钮。绘制与命中测试共用同一份矩形。
@@ -142,6 +144,14 @@ pub struct RenameView<'a> {
     pub buffer: &'a str,
 }
 
+/// 贴图来源菜单：点「选图」后从资产自带贴图里挑，或落到「从文件…」。
+#[derive(Debug, Clone, Copy)]
+pub struct PickView<'a> {
+    /// 菜单左上角（通常是「选图」按钮的下沿）。
+    pub anchor: (f32, f32),
+    pub labels: &'a [String],
+}
+
 /// 布局输入：所有会改变控件尺寸或文字的状态都从这里进。
 pub struct LayoutInput<'a> {
     pub width: u32,
@@ -160,6 +170,8 @@ pub struct LayoutInput<'a> {
     pub timeline_info: &'a str,
     /// 重命名输入框；`None` 表示没打开。
     pub rename: Option<RenameView<'a>>,
+    /// 贴图来源菜单；`None` 表示没打开。
+    pub pick: Option<PickView<'a>>,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
 }
@@ -189,6 +201,9 @@ pub struct Layout {
     pub tex_footer: Option<String>,
     pub popup: Option<Rect>,
     pub popup_items: Vec<Rect>,
+    /// 贴图来源菜单（点「选图」弹出）：整块矩形 + 每项矩形。
+    pub pick_menu: Option<Rect>,
+    pub pick_items: Vec<Rect>,
     pub status: Option<Rect>,
     pub hint: Option<Rect>,
     pub timeline_info: Rect,
@@ -518,6 +533,34 @@ impl Layout {
             Rect::new(10.0 * scale, height - 68.0 * scale, w, 18.0 * scale)
         };
 
+        // ---- 贴图来源菜单（「选图」下拉）----
+        let item_h = 28.0 * scale;
+        let (pick_menu, pick_items) = match input.pick {
+            Some(pick) if !pick.labels.is_empty() => {
+                let w = (300.0 * scale).min(width - 8.0 * scale);
+                let h = item_h * pick.labels.len() as f32 + 4.0 * scale;
+                let x = pick.anchor.0.min(width - w - 4.0 * scale).max(4.0 * scale);
+                let mut y = pick.anchor.1;
+                // 底部放不下就翻到鼠标上方：菜单不能跑出窗口，否则最后几项点不到。
+                if y + h > height - 4.0 * scale {
+                    y = (pick.anchor.1 - h - item_h).max(toolbar_h + 4.0 * scale);
+                }
+                let rect = Rect::new(x, y, w, h);
+                let items = (0..pick.labels.len())
+                    .map(|index| {
+                        Rect::new(
+                            rect.x + 2.0 * scale,
+                            rect.y + 2.0 * scale + index as f32 * item_h,
+                            w - 4.0 * scale,
+                            item_h,
+                        )
+                    })
+                    .collect();
+                (Some(rect), items)
+            }
+            _ => (None, Vec::new()),
+        };
+
         Layout {
             width,
             height,
@@ -540,6 +583,8 @@ impl Layout {
             tex_footer,
             popup,
             popup_items,
+            pick_menu,
+            pick_items,
             status,
             hint,
             timeline_info,
@@ -560,6 +605,18 @@ impl Layout {
         for (index, rect) in self.popup_items.iter().enumerate() {
             if rect.contains(x, y) {
                 return Some(Hit::PopupItem(index));
+            }
+        }
+        // 贴图来源菜单比导出菜单更「模态」：先判它，点在菜单里就是选项，点到
+        // 菜单外由 GUI 负责收起（否则会顺手点到下面的行）。
+        for (index, rect) in self.pick_items.iter().enumerate() {
+            if rect.contains(x, y) {
+                return Some(Hit::PickItem(index));
+            }
+        }
+        if let Some(menu) = self.pick_menu {
+            if menu.contains(x, y) {
+                return None;
             }
         }
         // 菜单展开时点在菜单矩形内但落在间隙上：不算命中按钮，免得「点菜单缝里」
@@ -1100,6 +1157,34 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(popup);
     }
 
+    // ---- 贴图来源菜单（内置贴图 / 从文件…）----
+    if let (Some(menu), Some(pick)) = (layout.pick_menu, input.pick) {
+        canvas.fill(menu, PANEL_BG);
+        canvas.fill(
+            Rect::new(menu.x, menu.y, menu.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        for (index, rect) in layout.pick_items.iter().enumerate() {
+            let hovered = layout.hover == Some(Hit::PickItem(index));
+            if hovered {
+                canvas.fill(*rect, ROW_HOVER);
+            }
+            canvas.text(
+                small,
+                Rect::new(
+                    rect.x + 8.0 * scale,
+                    rect.y,
+                    rect.w - 10.0 * scale,
+                    rect.h,
+                ),
+                &pick.labels[index],
+                if hovered { TEXT } else { TEXT_DIM },
+                false,
+            );
+        }
+        masks.push(menu);
+    }
+
     // ---- 时间轴说明（时间轴本体由 gfx 用 GPU 画，这里只补一行文字）----
     if layout.timeline_info.w > 0.0 {
         canvas.fill(layout.timeline_info, STATUS_BG);
@@ -1309,6 +1394,7 @@ mod tests {
             status_bad: false,
             timeline_info: "",
             rename: None,
+            pick: None,
             hover: None,
             pressed: None,
         }

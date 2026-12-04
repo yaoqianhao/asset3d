@@ -515,6 +515,7 @@ fn main() {
         tex_selected: None,
         tex_rows: Vec::new(),
         rename: None,
+        tex_pick: None,
         tex_note: String::new(),
         status: String::new(),
         status_bad: false,
@@ -601,6 +602,18 @@ struct RenameState {
     buffer: String,
 }
 
+/// 「选图」下拉：列出资产自带贴图（内置）+ 最后一项「从文件…」。
+#[derive(Debug, Clone)]
+struct TexPickState {
+    /// 面板行号（哪一行要绑图）。
+    row: usize,
+    /// 菜单左上角（按钮下沿）。
+    anchor: (f32, f32),
+    labels: Vec<String>,
+    /// 前 `builtin_count` 项是内置贴图。
+    builtin_count: usize,
+}
+
 impl RenameState {
     fn title(&self) -> &'static str {
         match self.kind {
@@ -682,6 +695,8 @@ struct ViewportApp {
     tex_rows: Vec<(TexTarget, texmap::Slot)>,
     /// 正在重命名的目标（`None` = 输入框没打开）。
     rename: Option<RenameState>,
+    /// 「选图」下拉菜单（`None` = 没打开）。
+    tex_pick: Option<TexPickState>,
     /// 面板底部的一行结果（自动匹配结果 / 读不到的贴图）。
     tex_note: String,
     /// 状态条文字。导出结果、载入失败都写这里——视口没有别的输出窗口。
@@ -770,6 +785,7 @@ impl ViewportApp {
         self.bindings = bindings;
         self.tex_selected = None;
         self.rename = None;
+        self.tex_pick = None;
         self.tex_scroll = 0;
         self.tex_note.clear();
         if let Some(gfx) = &mut self.gfx {
@@ -856,6 +872,7 @@ impl ViewportApp {
 
     fn unload(&mut self) {
         self.rename = None;
+        self.tex_pick = None;
         if let Some(gfx) = &mut self.gfx {
             gfx.clear_scene();
         }
@@ -1507,15 +1524,131 @@ impl ViewportApp {
         self.set_status(text, !has_uv);
     }
 
-    /// 弹对话框给某一行的槽位选图。
+    /// 对某一行的「选图」：先弹贴图来源菜单（资产自带贴图 + 从文件…）。
     fn pick_texture(&mut self, row: usize) {
-        let Some((target, slot)) = self.tex_rows.get(row).copied() else {
+        let Some((target, _)) = self.tex_rows.get(row).copied() else {
             return;
         };
         if target.material == usize::MAX {
             self.set_status("这个部件还没有材质，先给资产补一个材质再配图", true);
             return;
         }
+        let textures = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.textures.clone())
+            .unwrap_or_default();
+        if textures.is_empty() {
+            // 没有内置贴图就没什么可挑的，直接开文件对话框。
+            self.pick_texture_file(row);
+            return;
+        }
+        let anchor = self
+            .layout
+            .as_ref()
+            .and_then(|layout| {
+                layout
+                    .tex_rows
+                    .iter()
+                    .find(|item| item.index == row)
+                    .map(|item| (item.pick.x, item.pick.y + item.pick.h))
+            })
+            .unwrap_or((0.0, 0.0));
+        let labels: Vec<String> = textures
+            .iter()
+            .map(|texture| {
+                let size = match (texture.width, texture.height) {
+                    (Some(width), Some(height)) => format!("{width}×{height}"),
+                    _ => util::format_bytes(texture.bytes),
+                };
+                format!("内置 {}（{}）", texture.name, size)
+            })
+            .collect();
+        let builtin_count = labels.len();
+        let mut labels = labels;
+        labels.push("从文件…".to_string());
+        self.tex_pick = Some(TexPickState {
+            row,
+            anchor,
+            labels,
+            builtin_count,
+        });
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 菜单选择落地：内置贴图按索引绑定，「从文件…」转到文件对话框。
+    fn apply_pick_item(&mut self, index: usize) {
+        let Some(pick) = self.tex_pick.clone() else {
+            return;
+        };
+        self.tex_pick = None;
+        if index < pick.builtin_count {
+            let texture = self
+                .doc
+                .as_ref()
+                .and_then(|doc| doc.textures.get(index))
+                .cloned();
+            let Some(texture) = texture else {
+                return;
+            };
+            let Some((target, slot)) = self.tex_rows.get(pick.row).copied() else {
+                return;
+            };
+            if target.material == usize::MAX {
+                self.set_status("这个部件还没有材质，无法绑定贴图", true);
+                return;
+            }
+            self.assign_texture_index(target.material, slot, texture.index, &texture.name);
+        } else {
+            self.pick_texture_file(pick.row);
+        }
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 把某个槽位绑到资产自带的贴图（不复制图片）。
+    fn assign_texture_index(
+        &mut self,
+        material: usize,
+        slot: texmap::Slot,
+        texture_index: u32,
+        texture_name: &str,
+    ) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let material_name = doc
+            .materials
+            .get(material)
+            .map(|item| item.name.clone())
+            .unwrap_or_default();
+        let has_uv = texmap::has_uv(doc, material);
+        self.bindings
+            .set_index(material, &material_name, slot, texture_index, texture_name);
+        self.tex_selected = self
+            .tex_rows
+            .iter()
+            .position(|(target, row_slot)| target.material == material && *row_slot == slot);
+        self.tex_note = format!("已绑定内置贴图「{texture_name}」");
+        self.save_bindings();
+        self.rebuild_scene(false);
+        let mut text = format!(
+            "{}：内置贴图「{}」→ 材质「{material_name}」",
+            slot.label(),
+            texture_name
+        );
+        if !has_uv {
+            text.push_str("；这个网格没有 UV，贴图只会显示单色");
+        }
+        self.set_status(text, !has_uv);
+    }
+
+    /// 文件对话框选图（内部的「从文件…」路径）。
+    fn pick_texture_file(&mut self, row: usize) {
+        let Some((target, slot)) = self.tex_rows.get(row).copied() else {
+            return;
+        };
         let owner = hwnd_of_opt(self.window.as_deref());
         let initial = if self.doc_dir.as_os_str().is_empty() {
             self.dialog_root()
@@ -1677,14 +1810,19 @@ impl ViewportApp {
                 part.label.clone()
             };
             for slot in texmap::Slot::ALL {
-                let status = match material.and_then(|index| self.bindings.get(index, slot)) {
-                    Some(texture) => format!("✓ {}", file_name_of(Path::new(texture))),
+                let status = match material.and_then(|index| self.bindings.get_binding(index, slot)) {
+                    // 绑定到资产自带贴图（没有磁盘文件）。
+                    Some(binding) if binding.texture_index.is_some() => {
+                        format!("✓ 内置 {}", binding.texture_name)
+                    }
+                    Some(binding) => format!("✓ {}", file_name_of(Path::new(&binding.texture))),
                     None => match material_ref.and_then(|material| slot.index(material)) {
+                        // 资产自带的贴图就是「默认绑定」：显示成默认，清除自定义绑定后回到它。
                         Some(texture_index) => doc
                             .textures
                             .get(texture_index as usize)
-                            .map(|texture| format!("内置 {}", texture.name))
-                            .unwrap_or_else(|| "内置".to_string()),
+                            .map(|texture| format!("默认 {}", texture.name))
+                            .unwrap_or_else(|| "默认".to_string()),
                         None => "—".to_string(),
                     },
                 };
@@ -2022,6 +2160,13 @@ impl ViewportApp {
                         "跳过重命名（未设置 ASSET3D_GUI_SELFTEST_RENAME）".to_string(),
                     );
                 }
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_BUILTIN").is_some() {
+                    self.selftest_builtin_binding();
+                } else {
+                    self.selftest_note(
+                        "跳过内置贴图绑定（未设置 ASSET3D_GUI_SELFTEST_BUILTIN）".to_string(),
+                    );
+                }
             }
             6 => self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportAir)),
             7 => {
@@ -2082,6 +2227,44 @@ impl ViewportApp {
             }
             _ => self.selftest_finish(),
         }
+    }
+
+    /// 自测里的内置贴图绑定：把最后一张贴图绑到第一行，验证「不读磁盘也能绑」。
+    fn selftest_builtin_binding(&mut self) {
+        let Some((target, slot)) = self.tex_rows.first().copied() else {
+            self.selftest_note("内置贴图绑定跳过：没有部件行".to_string());
+            return;
+        };
+        let Some(texture) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.textures.last())
+            .cloned()
+        else {
+            self.selftest_note("内置贴图绑定跳过：资产没有贴图".to_string());
+            return;
+        };
+        if target.material == usize::MAX {
+            self.selftest_note("内置贴图绑定跳过：第一行没有材质".to_string());
+            return;
+        }
+        self.assign_texture_index(target.material, slot, texture.index, &texture.name);
+        // 绑定落在 sidecar 里（`self.doc` 只存资产本体，绑定时才叠加），所以校验
+        // 绑定的实际来源，而不是材质字段——材质字段要到导出前 `materialized` 才更新。
+        let ok = self
+            .bindings
+            .get_binding(target.material, slot)
+            .and_then(|binding| binding.texture_index)
+            == Some(texture.index);
+        if !ok {
+            if let Some(selftest) = self.selftest.as_mut() {
+                selftest.failed = true;
+            }
+        }
+        self.selftest_note(format!(
+            "内置贴图绑定：「{}」→ 材质 #{}（ok={ok}）",
+            texture.name, target.material
+        ));
     }
 
     /// 自测里的重命名：和用户点「部件改名」走同一条 `confirm_rename` 路径。
@@ -2497,6 +2680,15 @@ impl ViewportApp {
             (Some(title), Some(buffer)) => Some(ui::RenameView { title, buffer }),
             _ => None,
         };
+        let pick_anchor = self.tex_pick.as_ref().map(|pick| pick.anchor);
+        let pick_labels = self.tex_pick.as_ref().map(|pick| pick.labels.clone());
+        let pick_view = match (&pick_anchor, &pick_labels) {
+            (Some(anchor), Some(labels)) => Some(ui::PickView {
+                anchor: *anchor,
+                labels,
+            }),
+            _ => None,
+        };
         let input = ui::LayoutInput {
             width,
             height,
@@ -2524,6 +2716,7 @@ impl ViewportApp {
             status_bad: self.status_bad,
             timeline_info: &timeline_info,
             rename: rename_view,
+            pick: pick_view,
             hover: self.hover,
             pressed: self.pressed,
         };
@@ -2560,6 +2753,23 @@ impl ViewportApp {
                 }
                 _ => {
                     self.popup_open = false;
+                    self.pressed = None;
+                }
+            }
+            self.ui_dirty = true;
+            self.redraw();
+            return;
+        }
+
+        // 贴图来源菜单展开时同理：点菜单外第一下只收菜单，不再落到下面的行。
+        if self.tex_pick.is_some() {
+            self.ui_capture = true;
+            match self.hit_at(x, y) {
+                Some(hit @ ui::Hit::PickItem(_)) => {
+                    self.pressed = Some(hit);
+                }
+                _ => {
+                    self.tex_pick = None;
                     self.pressed = None;
                 }
             }
@@ -2652,6 +2862,7 @@ impl ViewportApp {
                 self.redraw();
             }
             ui::Hit::TexPick(index) => self.pick_texture(index),
+            ui::Hit::PickItem(index) => self.apply_pick_item(index),
             ui::Hit::TexClear(index) => self.clear_texture(index),
             ui::Hit::TexOp(ui::TexOp::Auto) => self.auto_match_textures(),
             ui::Hit::TexOp(ui::TexOp::ClearAll) => self.clear_all_textures(),
@@ -3327,7 +3538,14 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                         self.auto_match_textures();
                     }
                 }
-                Key::Named(NamedKey::Escape) => self.unload(),
+                Key::Named(NamedKey::Escape) => {
+                    if self.tex_pick.take().is_some() {
+                        self.ui_dirty = true;
+                        self.redraw();
+                    } else {
+                        self.unload()
+                    }
+                }
                 // 第三刀：空格播放 / 暂停，左右键逐帧（1/30s），PageUp/PageDown 跳
                 // 半秒；`L` 循环开关、`B` 骨骼线框、`N` 下一条动画。
                 Key::Named(NamedKey::Space) => self.set_playing(!self.playing),

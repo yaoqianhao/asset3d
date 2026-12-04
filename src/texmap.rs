@@ -147,7 +147,16 @@ pub struct Binding {
     #[serde(default)]
     pub slot: Slot,
     /// 贴图路径。相对路径按「源资产所在目录」解析，绝对路径原样用。
+    /// 绑定的是资产内置贴图时为空（看 `texture_index`）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub texture: String,
+    /// 绑定到**资产自带贴图**的下标（`AirDoc::textures`）。与 `texture` 二选一：
+    /// 内置贴图没有磁盘文件，只能按下标引用；下标漂移时用 `texture_name` 重定位。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub texture_index: Option<u32>,
+    /// 内置贴图名（人类可读备份 + 下标漂移后的重定位依据）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub texture_name: String,
 }
 
 /// 一次资产的完整绑定表。按 `(material, slot)` 去重并保持有序。
@@ -158,10 +167,15 @@ pub struct Bindings {
 
 impl Bindings {
     pub fn get(&self, material: usize, slot: Slot) -> Option<&str> {
+        self.get_binding(material, slot)
+            .map(|binding| binding.texture.as_str())
+    }
+
+    /// 完整绑定（区分文件绑定与内置贴图绑定）。
+    pub fn get_binding(&self, material: usize, slot: Slot) -> Option<&Binding> {
         self.items
             .iter()
             .find(|binding| binding.material == material && binding.slot == slot)
-            .map(|binding| binding.texture.as_str())
     }
 
     /// 设置 / 覆盖一条绑定。同一材质的同一槽位只会留一条。
@@ -180,6 +194,8 @@ impl Bindings {
         {
             existing.material_name = material_name.to_string();
             existing.texture = texture;
+            existing.texture_index = None;
+            existing.texture_name.clear();
             return;
         }
         self.items.push(Binding {
@@ -187,6 +203,40 @@ impl Bindings {
             material_name: material_name.to_string(),
             slot,
             texture,
+            texture_index: None,
+            texture_name: String::new(),
+        });
+        self.items
+            .sort_by_key(|binding| (binding.material, binding.slot));
+    }
+
+    /// 把某个槽位绑到资产自带的第 `index` 张贴图（不复制图片、不需要磁盘文件）。
+    pub fn set_index(
+        &mut self,
+        material: usize,
+        material_name: &str,
+        slot: Slot,
+        texture_index: u32,
+        texture_name: &str,
+    ) {
+        if let Some(existing) = self
+            .items
+            .iter_mut()
+            .find(|binding| binding.material == material && binding.slot == slot)
+        {
+            existing.material_name = material_name.to_string();
+            existing.texture.clear();
+            existing.texture_index = Some(texture_index);
+            existing.texture_name = texture_name.to_string();
+            return;
+        }
+        self.items.push(Binding {
+            material,
+            material_name: material_name.to_string(),
+            slot,
+            texture: String::new(),
+            texture_index: Some(texture_index),
+            texture_name: texture_name.to_string(),
         });
         self.items
             .sort_by_key(|binding| (binding.material, binding.slot));
@@ -263,12 +313,22 @@ impl Bindings {
         let mut out = Self::default();
         for binding in file.bindings {
             // 同一材质同一槽位出现两次时后者覆盖前者，与 GUI 的「再选一次就是改」一致。
-            out.set(
-                binding.material,
-                &binding.material_name,
-                binding.slot,
-                binding.texture,
-            );
+            if let Some(index) = binding.texture_index {
+                out.set_index(
+                    binding.material,
+                    &binding.material_name,
+                    binding.slot,
+                    index,
+                    &binding.texture_name,
+                );
+            } else {
+                out.set(
+                    binding.material,
+                    &binding.material_name,
+                    binding.slot,
+                    binding.texture,
+                );
+            }
         }
         Ok(out)
     }
@@ -871,21 +931,27 @@ pub fn apply(
             ));
             continue;
         }
-        let path = resolve_path(base_dir, &binding.texture);
-        let key = format!("{path}|{}", binding.slot.air_slot());
-        let mut index = cache.get(&key).copied();
-        if index.is_none() {
-            if let Ok(bytes) = read(&path) {
-                if !bytes.is_empty() {
-                    let created = doc.textures.len() as u32;
-                    doc.textures
-                        .push(build_texture(created, &binding.texture, binding.slot, bytes));
-                    cache.insert(key, created);
-                    index = Some(created);
+        let resolved = if let Some(index) = binding.texture_index {
+            // 内置贴图：不读磁盘，直接按下标引用；下标漂移就按名字找回来。
+            resolve_builtin(doc, index, &binding.texture_name)
+        } else {
+            let path = resolve_path(base_dir, &binding.texture);
+            let key = format!("{path}|{}", binding.slot.air_slot());
+            let mut index = cache.get(&key).copied();
+            if index.is_none() {
+                if let Ok(bytes) = read(&path) {
+                    if !bytes.is_empty() {
+                        let created = doc.textures.len() as u32;
+                        doc.textures
+                            .push(build_texture(created, &binding.texture, binding.slot, bytes));
+                        cache.insert(key, created);
+                        index = Some(created);
+                    }
                 }
             }
-        }
-        match index {
+            index
+        };
+        match resolved {
             Some(index) => {
                 binding
                     .slot
@@ -900,15 +966,37 @@ pub fn apply(
                 }
                 report.applied += 1;
             }
-            None => report.failed.push(binding.texture.clone()),
+            None => report.failed.push(if binding.texture_index.is_some() {
+                format!("内置贴图「{}」", binding.texture_name)
+            } else {
+                binding.texture.clone()
+            }),
         }
     }
     doc.stats.texture_count = doc.textures.len() as u32;
     report
 }
 
-fn build_texture(index: u32, source: &str, slot: Slot, bytes: Vec<u8>) -> AirTexture {
-    let (width, height, mime) = util::probe_image_size(&bytes)
+/// 内置贴图下标解析：下标有效且名字对得上就用它；否则按名字重定位；都没有返回 `None`。
+///
+/// 名字优先于下标是刻意的：资产重新导入后贴图顺序可能变（多一张少一张），名字通常
+/// 还是那个名字，按名字找回来的绑定才是用户想要的那张图。
+fn resolve_builtin(doc: &AirDoc, index: u32, name: &str) -> Option<u32> {
+    if let Some(texture) = doc.textures.get(index as usize) {
+        if name.is_empty() || texture.name == name {
+            return Some(index);
+        }
+    }
+    if name.is_empty() {
+        return None;
+    }
+    doc.textures
+        .iter()
+        .position(|texture| texture.name == name)
+        .map(|position| position as u32)
+}
+
+fn build_texture(index: u32, source: &str, slot: Slot, bytes: Vec<u8>) -> AirTexture {    let (width, height, mime) = util::probe_image_size(&bytes)
         .map(|(w, h, mime)| (Some(w), Some(h), mime.to_string()))
         .unwrap_or((None, None, String::new()));
     let name = Path::new(source)
@@ -1081,6 +1169,71 @@ mod tests {
         assert_eq!(kept.get(0, Slot::BaseColor), Some("old.png"));
         let (replaced, _) = auto_match(&doc, &candidates, true, &existing);
         assert_eq!(replaced.get(0, Slot::BaseColor), Some("/art/skin.png"));
+    }
+
+    #[test]
+    fn apply_binds_builtin_texture_by_index_without_reading_files() {
+        let mut doc = doc_with_material("Skin");
+        doc.textures.push(crate::air::AirTexture {
+            index: 0,
+            name: "内置皮肤".to_string(),
+            slot: "baseColorTexture".to_string(),
+            mime_type: "image/png".to_string(),
+            width: Some(8),
+            height: Some(8),
+            bytes: 4,
+            embedded: true,
+            data_base64: None,
+            source_path: None,
+        });
+        let mut bindings = Bindings::default();
+        bindings.set_index(0, "Skin", Slot::BaseColor, 0, "内置皮肤");
+        let mut read = |_path: &str| -> Result<Vec<u8>, String> {
+            panic!("内置贴图绑定不应读磁盘")
+        };
+        let report = apply(&mut doc, &bindings, "E:/art", &mut read);
+        assert_eq!(report.applied, 1);
+        assert!(report.failed.is_empty());
+        assert_eq!(doc.materials[0].base_color_texture, Some(0));
+    }
+
+    #[test]
+    fn apply_relocates_builtin_texture_by_name_when_index_moved() {
+        let mut doc = doc_with_material("Skin");
+        for (index, name) in ["A", "B"].iter().enumerate() {
+            doc.textures.push(crate::air::AirTexture {
+                index: index as u32,
+                name: name.to_string(),
+                slot: "baseColorTexture".to_string(),
+                mime_type: "image/png".to_string(),
+                width: Some(1),
+                height: Some(1),
+                bytes: 1,
+                embedded: true,
+                data_base64: None,
+                source_path: None,
+            });
+        }
+        let mut bindings = Bindings::default();
+        // 存的是下标 0，但名字是 B：重新导入后顺序变了，按名字找回来。
+        bindings.set_index(0, "Skin", Slot::BaseColor, 0, "B");
+        let mut read = |_path: &str| -> Result<Vec<u8>, String> { Err("不应读盘".to_string()) };
+        let report = apply(&mut doc, &bindings, "", &mut read);
+        assert_eq!(report.applied, 1);
+        assert_eq!(doc.materials[0].base_color_texture, Some(1));
+    }
+
+    #[test]
+    fn builtin_binding_round_trips_json() {
+        let mut bindings = Bindings::default();
+        bindings.set_index(3, "Skin", Slot::Normal, 5, "nrm");
+        bindings.set(3, "Skin", Slot::BaseColor, "skin.png");
+        let text = bindings.to_json("m.glb");
+        let back = Bindings::from_json(&text).expect("应能读回");
+        assert_eq!(back.get_binding(3, Slot::Normal).and_then(|b| b.texture_index), Some(5));
+        assert_eq!(back.get_binding(3, Slot::Normal).map(|b| b.texture_name.as_str()), Some("nrm"));
+        assert_eq!(back.get(3, Slot::BaseColor), Some("skin.png"));
+        assert_eq!(back.get_binding(3, Slot::BaseColor).and_then(|b| b.texture_index), None);
     }
 
     #[test]
