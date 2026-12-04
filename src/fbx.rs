@@ -1160,6 +1160,29 @@ fn extract_animations(doc: &mut AirDoc, scene: &ufbx::Scene, index_of: &HashMap<
     if scene.anim_stacks.is_empty() {
         return;
     }
+    // 源文件原生单位（厘米文件是 0.01）。关键帧的平移值不随 ufbx 的单位换算缩放，
+    // 需要在这里手动换成米，否则并进米制资产时骨骼会被推远几十米。
+    let unit_scale = {
+        let value = scene.settings.original_unit_meters as f32;
+        if value.is_finite() && value > 0.0 {
+            value
+        } else {
+            1.0
+        }
+    };
+    // 关键帧是**原生坐标系下的局部变换**，而节点 rest 已被 ufbx 换算到目标轴系
+    // （Y-up / Z-front）。这里把关键帧做同样的换算：平移 `M·t`，旋转 `M·q·M⁻¹`。
+    let axis_basis = animation_axis_conversion(&scene.settings.axes);
+    if axis_basis.is_none() {
+        doc.note(
+            "源文件是左手坐标系：关键帧按原样保留（不做镜像换算），动作姿态可能与底模不匹配"
+                .to_string(),
+        );
+    }
+    // 旋转的换算方向与平移相反：实测（Idle 首帧 vs 绑定姿态）用 M⁻¹·q·M 才对齐，
+    // 直接用 M·q·M⁻¹ 会让角色翻过来。FBX 的旋转关键帧与平移关键帧在轴系约定上
+    // 并不一致，这是源格式的历史包袱。
+    let axis_quat = axis_basis.map(|basis| quat_conjugate(util::quat_from_mat3(basis)));
     for stack in scene.anim_stacks.iter() {
         let name = stack.element.name.to_string();
         if stack.layers.is_empty() {
@@ -1195,18 +1218,26 @@ fn extract_animations(doc: &mut AirDoc, scene: &ufbx::Scene, index_of: &HashMap<
             let Some(&node_index) = index_of.get(&baked_node.element_id) else {
                 continue;
             };
+            // ufbx 把单位换算烘进了节点矩阵（target_unit_meters=1.0），但**烘焙出来的
+            // 关键帧数值仍是源文件的原生单位**：3ds Max/UE 导出的厘米文件里，髋骨
+            // 平移是 86.6 而不是 0.866。这里按 `original_unit_meters` 换成米，否则把
+            // 动作并进米制资产时，骨骼会被推到 86 米外（预览里整个人消失）。
             push_track(
                 &mut clip,
                 node_index,
                 "translation",
                 baked_node.translation_keys.as_ref(),
+                axis_basis,
+                unit_scale,
             );
-            push_rotation_track(&mut clip, node_index, baked_node.rotation_keys.as_ref());
+            push_rotation_track(&mut clip, node_index, baked_node.rotation_keys.as_ref(), axis_quat);
             push_track(
                 &mut clip,
                 node_index,
                 "scale",
                 baked_node.scale_keys.as_ref(),
+                None,
+                1.0,
             );
         }
         if clip.tracks.is_empty() {
@@ -1221,11 +1252,70 @@ fn extract_animations(doc: &mut AirDoc, scene: &ufbx::Scene, index_of: &HashMap<
     }
 }
 
+fn axis_vector(axis: ufbx::CoordinateAxis) -> [f32; 3] {
+    use ufbx::CoordinateAxis::*;
+    match axis {
+        PositiveX => [1.0, 0.0, 0.0],
+        NegativeX => [-1.0, 0.0, 0.0],
+        PositiveY => [0.0, 1.0, 0.0],
+        NegativeY => [0.0, -1.0, 0.0],
+        PositiveZ => [0.0, 0.0, 1.0],
+        NegativeZ => [0.0, 0.0, -1.0],
+        // 未知轴按「不换算」处理：调用方会用行列式判定，退化时保留原样。
+        _ => [0.0, 0.0, 0.0],
+    }
+}
+
+/// 源坐标系 → 目标坐标系（Y-up / Z-front / X-right）的旋转矩阵，行 = 源 right/up/front。
+///
+/// 只有在行列式为 +1 时才可用：左手系翻面是反射，套到四元数上会得到「镜像旋转」，
+/// 那比不换算更糟。返回 `None` 时保持原样并记 issue。
+fn animation_axis_conversion(axes: &ufbx::CoordinateAxes) -> Option<[[f32; 3]; 3]> {
+    let m = [
+        axis_vector(axes.right),
+        axis_vector(axes.up),
+        axis_vector(axes.front),
+    ];
+    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
+    if det > 0.5 {
+        Some(m)
+    } else {
+        None
+    }
+}
+
+fn rotate_vector(m: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
+    [
+        m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+        m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+        m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2],
+    ]
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+    let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn quat_conjugate(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
 fn push_track(
     clip: &mut AirAnimation,
     node: u32,
     property: &str,
     keys: &[ufbx::BakedVec3],
+    axis_basis: Option<[[f32; 3]; 3]>,
+    factor: f32,
 ) {
     // 只有 1 个关键帧等于常量，播放时没有意义，直接省掉（体积能小一个量级）
     if keys.len() < 2 {
@@ -1235,7 +1325,16 @@ fn push_track(
     let mut values = Vec::with_capacity(keys.len());
     for key in keys {
         times.push(key.time as f32);
-        values.push([key.value.x as f32, key.value.y as f32, key.value.z as f32, 0.0]);
+        let mut value = [key.value.x as f32, key.value.y as f32, key.value.z as f32];
+        if let Some(basis) = &axis_basis {
+            value = rotate_vector(basis, value);
+        }
+        values.push([
+            value[0] * factor,
+            value[1] * factor,
+            value[2] * factor,
+            0.0,
+        ]);
     }
     clip.tracks.push(AirTrack {
         node,
@@ -1247,7 +1346,12 @@ fn push_track(
     });
 }
 
-fn push_rotation_track(clip: &mut AirAnimation, node: u32, keys: &[ufbx::BakedQuat]) {
+fn push_rotation_track(
+    clip: &mut AirAnimation,
+    node: u32,
+    keys: &[ufbx::BakedQuat],
+    axis_quat: Option<[f32; 4]>,
+) {
     if keys.len() < 2 {
         return;
     }
@@ -1255,12 +1359,11 @@ fn push_rotation_track(clip: &mut AirAnimation, node: u32, keys: &[ufbx::BakedQu
     let mut values = Vec::with_capacity(keys.len());
     for key in keys {
         times.push(key.time as f32);
-        values.push(util::normalize_quat([
-            key.value.x as f32,
-            key.value.y as f32,
-            key.value.z as f32,
-            key.value.w as f32,
-        ]));
+        let mut q = [key.value.x as f32, key.value.y as f32, key.value.z as f32, key.value.w as f32];
+        if let Some(axis) = axis_quat {
+            q = quat_mul(quat_mul(axis, q), quat_conjugate(axis));
+        }
+        values.push(util::normalize_quat(q));
     }
     clip.tracks.push(AirTrack {
         node,
@@ -1520,6 +1623,26 @@ Connections:  {
 
     /// 文件不在时退回「只有路径」：导出不再自包含，但元数据与槽位仍在。
     #[test]
+    #[test]
+    fn fbx_z_up_animation_axes_convert_to_y_up() {
+        let axes = ufbx::CoordinateAxes {
+            right: ufbx::CoordinateAxis::PositiveX,
+            up: ufbx::CoordinateAxis::PositiveZ,
+            front: ufbx::CoordinateAxis::NegativeY,
+        };
+        let basis = animation_axis_conversion(&axes).expect("right-handed axes must convert");
+        // 源文件里沿 +Z 的位移（UE 的“向上”）换到目标后应落在 +Y。
+        let up = rotate_vector(&basis, [0.0, 0.0, 1.0]);
+        assert!((up[1] - 1.0).abs() < 1e-5, "{up:?}");
+        // 左手系（行列式 -1）不能当旋转用，必须拒绝。
+        let mirrored = ufbx::CoordinateAxes {
+            right: ufbx::CoordinateAxis::PositiveX,
+            up: ufbx::CoordinateAxis::PositiveZ,
+            front: ufbx::CoordinateAxis::PositiveY,
+        };
+        assert!(animation_axis_conversion(&mirrored).is_none());
+    }
+
     fn missing_external_texture_keeps_path_only() {
         let mut doc = AirDoc::new("fbx", "models/quad.fbx");
         let mut fetch = |_path: &str| -> Option<Vec<u8>> { None };
