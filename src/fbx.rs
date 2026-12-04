@@ -1179,10 +1179,14 @@ fn extract_animations(doc: &mut AirDoc, scene: &ufbx::Scene, index_of: &HashMap<
                 .to_string(),
         );
     }
-    // 旋转的换算方向与平移相反：实测（Idle 首帧 vs 绑定姿态）用 M⁻¹·q·M 才对齐，
-    // 直接用 M·q·M⁻¹ 会让角色翻过来。FBX 的旋转关键帧与平移关键帧在轴系约定上
-    // 并不一致，这是源格式的历史包袱。
-    let axis_quat = axis_basis.map(|basis| quat_conjugate(util::quat_from_mat3(basis)));
+    // 旋转关键帧**不需要**再做轴系换算：ufbx 已经把旋转烘到目标轴系（只有平移值
+    // 仍是原生单位/轴系）。实测对 default_male_baked / wardrobe_shape 两个 UE 骨架
+    // 目标，不做旋转换算都是直立的，做了反而会躺倒。保留环境变量用于诊断个别文件。
+    let axis_quat = match std::env::var("ASSET3D_FBX_ROT_AXIS").as_deref() {
+        Ok("conv") => axis_basis.map(util::quat_from_mat3),
+        Ok("inv") => axis_basis.map(|basis| quat_conjugate(util::quat_from_mat3(basis))),
+        _ => None,
+    };
     for stack in scene.anim_stacks.iter() {
         let name = stack.element.name.to_string();
         if stack.layers.is_empty() {

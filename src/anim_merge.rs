@@ -97,6 +97,12 @@ pub fn merge_into(base: &mut AirDoc, source: &AirDoc, label: &str) -> Result<Mer
                 Some(node) => {
                     let mut moved = track.clone();
                     moved.node = node;
+                    if let (Some(source_node), Some(base_node)) = (
+                        source.nodes.get(track.node as usize),
+                        base.nodes.get(node as usize),
+                    ) {
+                        retarget_track(&mut moved, source_node, base_node);
+                    }
                     tracks.push(moved);
                 }
                 None => report.dropped_tracks += 1,
@@ -193,6 +199,98 @@ fn clip_display_name(name: &str, label: &str, source_clip_count: usize) -> Strin
     } else {
         trimmed.to_string()
     }
+}
+
+/// 把一条轨道从源骨架的局部空间换算到底模骨架的局部空间。
+///
+/// 直接拷贝局部变换只在「两边绑定姿态完全一致」时成立；实战里同一个 UE Mannequin
+/// 骨架也可能有 T-pose / A-pose、不同骨长、不同绑定位移。UE 的重定向做法是**保留
+/// 相对绑定姿态的差量**：
+///
+/// - 旋转：`q' = R_base · (R_src⁻¹ · q)`——先去掉源绑定姿态，再叠到底模绑定姿态上；
+/// - 位移：`t' = t_base + (t - t_src)`——平移增量照搬，基准换成底模的骨长；
+/// - 缩放：按 `base_scale / src_scale` 的比例缩放。
+///
+/// 两边绑定姿态相同时，上面三式分别退化为 `q`、`t`、`s`，与直接拷贝一致。
+fn retarget_track(track: &mut crate::air::AirTrack, src: &crate::air::AirNode, base: &crate::air::AirNode) {
+    match track.property.as_str() {
+        "rotation" => {
+            let src_rest = normalize_quat(src.rotation);
+            let base_rest = normalize_quat(base.rotation);
+            for value in &mut track.values {
+                let q = normalize_quat([value[0], value[1], value[2], value[3]]);
+                // 源绑定姿态的逆 → 动画相对绑定姿态的增量
+                let delta = quat_mul(quat_conjugate(src_rest), q);
+                let out = normalize_quat(quat_mul(base_rest, delta));
+                *value = [out[0], out[1], out[2], out[3]];
+            }
+        }
+        "translation" => {
+            // 以**动画首帧**为锚，而不是源绑定位置：不少 FBX 的绑定位置带着场景偏移
+            // （实测 pelvis rest z=96.75，而动画值是 0.866），用 rest 做基准会把 96 m
+            // 的偏移搬进底模。锚定首帧后：首帧 = 底模 rest，之后只保留相对运动。
+            let anchor = track
+                .values
+                .first()
+                .map(|value| [value[0], value[1], value[2]])
+                .unwrap_or(src.position);
+            let offset = [
+                base.position[0] - anchor[0],
+                base.position[1] - anchor[1],
+                base.position[2] - anchor[2],
+            ];
+            for value in &mut track.values {
+                value[0] += offset[0];
+                value[1] += offset[1];
+                value[2] += offset[2];
+            }
+        }
+        "scale" => {
+            let ratio = [
+                safe_ratio(base.scale[0], src.scale[0]),
+                safe_ratio(base.scale[1], src.scale[1]),
+                safe_ratio(base.scale[2], src.scale[2]),
+            ];
+            for value in &mut track.values {
+                value[0] *= ratio[0];
+                value[1] *= ratio[1];
+                value[2] *= ratio[2];
+            }
+        }
+        _ => {}
+    }
+}
+
+fn safe_ratio(base: f32, src: f32) -> f32 {
+    if src.is_finite() && src.abs() > 1e-6 && base.is_finite() && base.abs() > 1e-6 {
+        base / src
+    } else {
+        1.0
+    }
+}
+
+fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
+    let len = (q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]).sqrt();
+    if len > 1e-8 && len.is_finite() {
+        [q[0] / len, q[1] / len, q[2] / len, q[3] / len]
+    } else {
+        [0.0, 0.0, 0.0, 1.0]
+    }
+}
+
+fn quat_mul(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let (ax, ay, az, aw) = (a[0], a[1], a[2], a[3]);
+    let (bx, by, bz, bw) = (b[0], b[1], b[2], b[3]);
+    [
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+        aw * bw - ax * bx - ay * by - az * bz,
+    ]
+}
+
+fn quat_conjugate(q: [f32; 4]) -> [f32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
 }
 
 /// 动作包重名时追加 ` (2)`、` (3)`……直到不冲突。
@@ -297,6 +395,51 @@ mod tests {
         source.animations = vec![clip("Run", 1)];
         merge_into(&mut base, &source, "hero.glb").expect("应能合并");
         assert_eq!(base.animations[0].name, "Run");
+    }
+
+    #[test]
+    fn retarget_preserves_rest_when_animation_is_neutral() {
+        // 源绑定姿态单位旋转、底模绑定姿态是绕 Y 的 90°：中性动画落到目标后应等于
+        // 底模的绑定姿态，而不是把底模掰回单位旋转。
+        let mut base = base_doc();
+        let mut source = AirDoc::new("fbx", "a.fbx");
+        source.nodes = vec![node(0, "Hips", "Root/Hips")];
+        base.nodes[1].rotation = [0.0, std::f32::consts::FRAC_1_SQRT_2, 0.0, std::f32::consts::FRAC_1_SQRT_2];
+        let mut clip = clip("walk", 0);
+        // 源里的 Hips 是 base 的下标 1，轨道改指向源的下标 0
+        clip.tracks[0].values = vec![[0.0, 0.0, 0.0, 1.0]; 2];
+        source.animations = vec![clip];
+
+        merge_into(&mut base, &source, "a.fbx").expect("应能合并");
+        let value = base.animations[0].tracks[0].values[0];
+        let expected = base.nodes[1].rotation;
+        for axis in 0..4 {
+            assert!(
+                (value[axis] - expected[axis]).abs() < 1e-4,
+                "分量 {axis}: {:?} vs {:?}",
+                value,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn retarget_offsets_translation_to_base_rest() {
+        let mut base = base_doc();
+        base.nodes[1].position = [0.0, 1.2, 0.0];
+        let mut source = AirDoc::new("fbx", "a.fbx");
+        source.nodes = vec![node(0, "Hips", "Root/Hips")];
+        source.nodes[0].position = [0.0, 0.2, 0.0];
+        let mut clip = clip("walk", 0);
+        clip.tracks[0].property = "translation".to_string();
+        clip.tracks[0].values = vec![[0.0, 0.3, 0.0, 0.0], [0.0, 0.5, 0.0, 0.0]];
+        source.animations = vec![clip];
+
+        merge_into(&mut base, &source, "a.fbx").expect("应能合并");
+        let values = &base.animations[0].tracks[0].values;
+        // 首帧锚到底模 rest(1.2)，第二帧保留 +0.2 的运动
+        assert!((values[0][1] - 1.2).abs() < 1e-4, "{:?}", values[0]);
+        assert!((values[1][1] - 1.4).abs() < 1e-4, "{:?}", values[1]);
     }
 
     #[test]

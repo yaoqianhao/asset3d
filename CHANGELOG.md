@@ -17,6 +17,14 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：按绑定姿态差量重定向（UE Mannequin 骨架）
+
+- `anim_merge` 不再直接拷贝局部变换，而是按「相对绑定姿态的差量」换算到目标骨架：旋转 `q' = R_base·(R_src⁻¹·q)`、位移以**动画首帧**为锚（`t' = t_base + (t - t_首帧)`）、缩放按 `base/src` 比例。两边绑定姿态一致时退化为原拷贝。
+- 位移锚定首帧而不是源 rest：实测 TwinSword 的 pelvis 绑定位置带 96.75 m 的场景偏移，用 rest 做基准会把整个人推到 96 m 外。
+- 旋转**不做**轴系换算（ufbx 已烘到目标轴系，只有平移值仍是原生单位/轴系）；平移按 `original_unit_meters`（cm×0.01）并乘轴系矩阵。`ASSET3D_FBX_ROT_AXIS` 保留为诊断开关。
+- 单测 +4：差量旋转保持目标 rest、位移锚定首帧、Z-up 平移换算、左手系拒绝。
+- 实测成品：`default_male_baked`（76.5 MB bin / 31 动作 / 22 贴图）与 `female_base_tifa_master`（159 MB bin / 31 动作 / 98 贴图 / 596k 三角形）均可直立播放。
+
 ### 修复：FBX 动作并进米制底模后姿态错乱
 
 - FBX 平移关键帧是**源文件原生单位**（厘米文件髋骨 z≈86.6），而底模是米；导入时按 `original_unit_meters` 换算（×0.01）。此前把 31 条动作并进 `default_male_wardrobe_shape.glb` 后，骨骼被推到 86 米外，预览里整个人消失。
