@@ -516,6 +516,7 @@ fn main() {
         tex_rows: Vec::new(),
         rename: None,
         tex_pick: None,
+        mesh_menu: None,
         tex_mesh: 0,
         hidden_meshes: std::collections::HashSet::new(),
         isolate_mesh: false,
@@ -618,6 +619,13 @@ struct TexPickState {
     builtin_count: usize,
 }
 
+/// 网格编辑菜单：隐藏 / 只看 / 改名 / 删除外壳网格。
+#[derive(Debug, Clone)]
+struct MeshMenuState {
+    anchor: (f32, f32),
+    labels: Vec<String>,
+}
+
 impl RenameState {
     fn title(&self) -> &'static str {
         match self.kind {
@@ -701,6 +709,8 @@ struct ViewportApp {
     rename: Option<RenameState>,
     /// 「选图」下拉菜单（`None` = 没打开）。
     tex_pick: Option<TexPickState>,
+    /// 网格编辑菜单（`None` = 没打开）。
+    mesh_menu: Option<MeshMenuState>,
     /// 当前编辑哪个网格（按 mesh 分组后，面板只显示这一个网格的槽位）。
     tex_mesh: usize,
     /// 预览里隐藏的网格（只影响显示，导出仍包含全部）。
@@ -798,6 +808,7 @@ impl ViewportApp {
         self.tex_selected = None;
         self.rename = None;
         self.tex_pick = None;
+        self.mesh_menu = None;
         self.tex_scroll = 0;
         self.tex_note.clear();
         // 换资产后从第一个网格开始编辑：旧的 mesh 下标可能已经越界。
@@ -890,6 +901,7 @@ impl ViewportApp {
     fn unload(&mut self) {
         self.rename = None;
         self.tex_pick = None;
+        self.mesh_menu = None;
         if let Some(gfx) = &mut self.gfx {
             gfx.clear_scene();
         }
@@ -1466,6 +1478,128 @@ impl ViewportApp {
         self.redraw();
     }
 
+    /// 打开网格编辑菜单（隐藏 / 只看 / 改名 / 删除）。
+    fn open_mesh_menu(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        let anchor = self
+            .layout
+            .as_ref()
+            .and_then(|layout| layout.tex_mesh_edit.map(|rect| (rect.x, rect.y + rect.h)))
+            .unwrap_or((0.0, 0.0));
+        self.mesh_menu = Some(MeshMenuState {
+            anchor,
+            labels: self.mesh_menu_labels(),
+        });
+        self.tex_pick = None;
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 菜单文案要随「当前是否隐藏 / 是否只看」变化。
+    fn mesh_menu_labels(&self) -> Vec<String> {
+        let hidden = self.hidden_meshes.contains(&self.tex_mesh);
+        vec![
+            if hidden {
+                "显示此件".to_string()
+            } else {
+                "隐藏此件".to_string()
+            },
+            if self.isolate_mesh {
+                "恢复全显".to_string()
+            } else {
+                "只看此件".to_string()
+            },
+            "重命名此件…".to_string(),
+            "删除此网格（导出也不含）".to_string(),
+            "删除其它网格（只留此件）".to_string(),
+            "恢复全部显示".to_string(),
+        ]
+    }
+
+    fn apply_mesh_menu_item(&mut self, index: usize) {
+        self.mesh_menu = None;
+        match index {
+            0 => self.toggle_mesh_visible(),
+            1 => self.isolate_current_mesh(),
+            2 => {
+                let (mesh_index, part_index) = self
+                    .doc
+                    .as_ref()
+                    .and_then(|doc| {
+                        parts::parts_of(doc)
+                            .into_iter()
+                            .find(|part| part.mesh == self.tex_mesh)
+                    })
+                    .map(|part| (part.mesh, part.part))
+                    .unwrap_or((self.tex_mesh, 0));
+                self.start_rename(RenameKind::Part {
+                    mesh: mesh_index,
+                    part: part_index,
+                });
+            }
+            3 => self.delete_current_mesh(),
+            4 => self.delete_other_meshes(),
+            5 => {
+                self.hidden_meshes.clear();
+                self.isolate_mesh = false;
+                self.after_visibility_change("已恢复显示全部网格".to_string());
+            }
+            _ => {}
+        }
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 删除当前网格：从文档里移除，导出也不再包含它（源文件不动）。
+    fn delete_current_mesh(&mut self) {
+        let label = self.mesh_label();
+        let outcome = self
+            .doc
+            .as_mut()
+            .map(|doc| parts::remove_mesh(doc, self.tex_mesh));
+        match outcome {
+            Some(Ok(_)) => {
+                self.hidden_meshes.clear();
+                self.isolate_mesh = false;
+                self.tex_selected = None;
+                self.tex_mesh = self.tex_mesh.min(self.mesh_count().saturating_sub(1));
+                self.rebuild_scene(false);
+                self.set_status(
+                    format!("已删除网格「{label}」（导出不再包含；源文件未改，按 Home 重载可恢复）"),
+                    false,
+                );
+            }
+            Some(Err(err)) => self.set_status(format!("删除失败：{err}"), true),
+            None => {}
+        }
+    }
+
+    /// 只保留当前网格。
+    fn delete_other_meshes(&mut self) {
+        let label = self.mesh_label();
+        let outcome = self
+            .doc
+            .as_mut()
+            .map(|doc| parts::keep_only_mesh(doc, self.tex_mesh));
+        match outcome {
+            Some(Ok(removed)) => {
+                self.hidden_meshes.clear();
+                self.isolate_mesh = false;
+                self.tex_selected = None;
+                self.tex_mesh = 0;
+                self.rebuild_scene(false);
+                self.set_status(
+                    format!("已删除其余 {removed} 个网格，只保留「{label}」（源文件未改）"),
+                    false,
+                );
+            }
+            Some(Err(err)) => self.set_status(format!("删除失败：{err}"), true),
+            None => {}
+        }
+    }
+
     /// 当前网格的「隐藏 / 显示」切换。
     fn toggle_mesh_visible(&mut self) {
         self.isolate_mesh = false;
@@ -1660,6 +1794,7 @@ impl ViewportApp {
         let Some((target, _)) = self.tex_rows.get(row).copied() else {
             return;
         };
+        self.mesh_menu = None;
         if target.material == usize::MAX {
             self.set_status("这个部件还没有材质，先给资产补一个材质再配图", true);
             return;
@@ -2337,6 +2472,26 @@ impl ViewportApp {
                         self.selftest_note(format!("隐藏网格 {indices:?} 后截图"));
                     }
                 }
+                // 可选：删除指定网格（验证「菜单编辑外壳网格」的落盘结果）。
+                if let Some(raw) = std::env::var_os("ASSET3D_GUI_SELFTEST_DELETE") {
+                    let mut indices: Vec<usize> = raw
+                        .to_string_lossy()
+                        .split(',')
+                        .filter_map(|item| item.trim().parse::<usize>().ok())
+                        .filter(|index| *index < self.mesh_count())
+                        .collect();
+                    indices.sort_unstable();
+                    indices.reverse();
+                    let before = self.mesh_count();
+                    for index in indices {
+                        self.tex_mesh = index;
+                        self.delete_current_mesh();
+                    }
+                    self.selftest_note(format!(
+                        "删除网格后：{before} → {} 个网格",
+                        self.mesh_count()
+                    ));
+                }
             }
             6 => self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportAir)),
             7 => {
@@ -2403,6 +2558,27 @@ impl ViewportApp {
                     self.selftest_shot("02c-hidden");
                 } else {
                     self.selftest_note("未设置隐藏网格，跳过 02c 截图".to_string());
+                }
+            }
+            17 => {
+                // 删除截图也放到下一拍：同一拍里删完就抓会抓到上一帧。
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_DELETE").is_some() {
+                    self.selftest_shot("02d-deleted");
+                } else {
+                    self.selftest_note("未删除网格，跳过 02d 截图".to_string());
+                }
+            }
+            18 => {
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_MENU").is_some() {
+                    self.open_mesh_menu();
+                    self.selftest_note("已打开网格编辑菜单".to_string());
+                } else {
+                    self.selftest_note("未打开网格菜单，跳过 02e 截图".to_string());
+                }
+            }
+            19 => {
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_MENU").is_some() {
+                    self.selftest_shot("02e-mesh-menu");
                 }
             }
             _ => self.selftest_finish(),
@@ -2931,6 +3107,15 @@ impl ViewportApp {
             }),
             _ => None,
         };
+        let mesh_menu_anchor = self.mesh_menu.as_ref().map(|menu| menu.anchor);
+        let mesh_menu_labels = self.mesh_menu.as_ref().map(|menu| menu.labels.clone());
+        let mesh_menu_view = match (&mesh_menu_anchor, &mesh_menu_labels) {
+            (Some(anchor), Some(labels)) => Some(ui::PickView {
+                anchor: *anchor,
+                labels,
+            }),
+            _ => None,
+        };
         let input = ui::LayoutInput {
             width,
             height,
@@ -2964,6 +3149,7 @@ impl ViewportApp {
             timeline_info: &timeline_info,
             rename: rename_view,
             pick: pick_view,
+            mesh_menu: mesh_menu_view,
             edit_hint: &edit_hint,
             hover: self.hover,
             pressed: self.pressed,
@@ -3001,6 +3187,23 @@ impl ViewportApp {
                 }
                 _ => {
                     self.popup_open = false;
+                    self.pressed = None;
+                }
+            }
+            self.ui_dirty = true;
+            self.redraw();
+            return;
+        }
+
+        // 网格编辑菜单展开时同理：点菜单外第一下只收菜单。
+        if self.mesh_menu.is_some() {
+            self.ui_capture = true;
+            match self.hit_at(x, y) {
+                Some(hit @ ui::Hit::MeshMenuItem(_)) => {
+                    self.pressed = Some(hit);
+                }
+                _ => {
+                    self.mesh_menu = None;
                     self.pressed = None;
                 }
             }
@@ -3113,6 +3316,8 @@ impl ViewportApp {
             ui::Hit::PickItem(index) => self.apply_pick_item(index),
             ui::Hit::TexMeshPrev => self.cycle_mesh(-1),
             ui::Hit::TexMeshNext => self.cycle_mesh(1),
+            ui::Hit::TexMeshEdit => self.open_mesh_menu(),
+            ui::Hit::MeshMenuItem(index) => self.apply_mesh_menu_item(index),
             ui::Hit::TexOp(ui::TexOp::ToggleVisible) => self.toggle_mesh_visible(),
             ui::Hit::TexOp(ui::TexOp::IsolateMesh) => self.isolate_current_mesh(),
             ui::Hit::TexClear(index) => self.clear_texture(index),
@@ -3792,6 +3997,9 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                 }
                 Key::Named(NamedKey::Escape) => {
                     if self.tex_pick.take().is_some() {
+                        self.ui_dirty = true;
+                        self.redraw();
+                    } else if self.mesh_menu.take().is_some() {
                         self.ui_dirty = true;
                         self.redraw();
                     } else {

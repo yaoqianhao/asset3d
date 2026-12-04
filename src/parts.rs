@@ -263,6 +263,41 @@ fn unique_path(doc: &AirDoc, path: String) -> String {
     format!("{path} #dup")
 }
 
+/// 删除一个网格（连同挂它的节点引用）。返回被删网格的名字。
+///
+/// 只动 `AirDoc` 里的网格表：几何、材质、贴图都随网格一起离开导出；节点只是
+/// 不再引用它（节点本身保留，避免打乱动画/蒙皮引用的下标）。
+pub fn remove_mesh(doc: &mut AirDoc, mesh_index: usize) -> Result<String, String> {
+    if mesh_index >= doc.meshes.len() {
+        return Err(format!("网格 #{mesh_index} 不存在"));
+    }
+    let removed = doc.meshes.remove(mesh_index);
+    for node in &mut doc.nodes {
+        match node.mesh {
+            Some(index) if index as usize == mesh_index => node.mesh = None,
+            Some(index) if index as usize > mesh_index => node.mesh = Some(index - 1),
+            _ => {}
+        }
+    }
+    doc.stats.mesh_count = doc.meshes.len() as u32;
+    Ok(removed.name)
+}
+
+/// 只保留一个网格，删除其余全部（菜单里的「删除其它网格」）。
+pub fn keep_only_mesh(doc: &mut AirDoc, mesh_index: usize) -> Result<usize, String> {
+    if mesh_index >= doc.meshes.len() {
+        return Err(format!("网格 #{mesh_index} 不存在"));
+    }
+    let mut removed = 0usize;
+    for index in (0..doc.meshes.len()).rev() {
+        if index != mesh_index {
+            remove_mesh(doc, index)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
 /// 重命名一个部件：同时改网格名与部件名（面板显示的就是部件名）。
 pub fn rename_part(doc: &mut AirDoc, mesh_index: usize, part_index: usize, name: &str) -> Result<(), String> {
     let name = name.trim();
@@ -411,6 +446,44 @@ mod tests {
         assert_eq!(a.uvs.len(), a.positions.len());
         assert_eq!(doc.stats.mesh_count, 2);
         assert_eq!(doc.stats.material_count, 2);
+    }
+
+    #[test]
+    fn remove_mesh_remaps_node_references() {
+        let mut doc = doc_with(vec![part(0, "a", 0, 3)], vec![mat(0, "a")]);
+        let mut second = quad_mesh(vec![part(0, "b", 0, 3)]);
+        second.name = "second".to_string();
+        doc.meshes.push(second);
+        doc.nodes.push(node(1, "extra", "Root/extra", Some(1)));
+
+        let removed = remove_mesh(&mut doc, 0).expect("应能删除");
+        assert_eq!(removed, "body");
+        assert_eq!(doc.meshes.len(), 1);
+        assert_eq!(doc.meshes[0].name, "second");
+        // 原来挂 0 的节点不再挂网格；原来挂 1 的节点跟着前移成 0。
+        assert_eq!(doc.nodes[0].mesh, None);
+        assert_eq!(doc.nodes[1].mesh, Some(0));
+        assert_eq!(doc.stats.mesh_count, 1);
+    }
+
+    #[test]
+    fn keep_only_mesh_removes_the_rest() {
+        let mut doc = doc_with(vec![part(0, "a", 0, 3)], vec![mat(0, "a")]);
+        for name in ["b", "c"] {
+            let mut extra = quad_mesh(vec![part(0, name, 0, 3)]);
+            extra.name = name.to_string();
+            doc.meshes.push(extra);
+        }
+        for (index, name) in [(1u32, "nb"), (2u32, "nc")] {
+            doc.nodes.push(node(index, name, "Root/extra", Some(index)));
+        }
+
+        let removed = keep_only_mesh(&mut doc, 1).expect("应能保留");
+        assert_eq!(removed, 2);
+        assert_eq!(doc.meshes.len(), 1);
+        assert_eq!(doc.meshes[0].name, "b");
+        let references: Vec<Option<u32>> = doc.nodes.iter().map(|node| node.mesh).collect();
+        assert_eq!(references, vec![None, Some(0), None]);
     }
 
     #[test]

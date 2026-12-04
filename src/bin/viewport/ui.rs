@@ -110,6 +110,10 @@ pub enum Hit {
     /// 贴图面板顶部的网格选择：上一个 / 下一个。
     TexMeshPrev,
     TexMeshNext,
+    /// 打开「网格编辑」菜单（隐藏 / 只看 / 改名 / 删除）。
+    TexMeshEdit,
+    /// 网格编辑菜单的第 `n` 项。
+    MeshMenuItem(usize),
 }
 
 /// 贴图面板里的一行：材质 + 两个按钮。绘制与命中测试共用同一份矩形。
@@ -186,6 +190,8 @@ pub struct LayoutInput<'a> {
     pub rename: Option<RenameView<'a>>,
     /// 贴图来源菜单；`None` 表示没打开。
     pub pick: Option<PickView<'a>>,
+    /// 网格编辑菜单；`None` 表示没打开。
+    pub mesh_menu: Option<PickView<'a>>,
     /// 视口左上角的一行提示（「正在编辑：xxx」）；空串不画。
     pub edit_hint: &'a str,
     pub hover: Option<Hit>,
@@ -215,8 +221,12 @@ pub struct Layout {
     /// 网格选择条：上一件 / 名字 / 下一件。
     pub tex_mesh_prev: Option<Rect>,
     pub tex_mesh_next: Option<Rect>,
+    pub tex_mesh_edit: Option<Rect>,
     pub tex_mesh_label: Option<Rect>,
     pub tex_mesh_text: String,
+    /// 网格编辑菜单：整块矩形 + 每项矩形。
+    pub mesh_menu: Option<Rect>,
+    pub mesh_menu_items: Vec<Rect>,
     pub tex_rows: Vec<TexRowLayout>,
     pub tex_visible_rows: usize,
     pub tex_footer: Option<String>,
@@ -426,7 +436,7 @@ impl Layout {
             tex_panel,
             tex_header,
             tex_ops,
-            (tex_mesh_prev, tex_mesh_next, tex_mesh_label, tex_mesh_text),
+            (tex_mesh_prev, tex_mesh_next, tex_mesh_edit, tex_mesh_label, tex_mesh_text),
             tex_rows,
             tex_visible_rows,
             tex_footer,
@@ -494,6 +504,7 @@ impl Layout {
                 let selector_h = 30.0 * scale;
                 let sel_y = toolbar_h + header_h + ops_h;
                 let nav_w = 30.0 * scale;
+                let edit_w = 56.0 * scale;
                 let mesh_prev = Rect::new(tex_x + gap, sel_y + gap * 0.5, nav_w, selector_h - gap);
                 let mesh_next = Rect::new(
                     tex_x + tex_w - gap - nav_w,
@@ -501,10 +512,16 @@ impl Layout {
                     nav_w,
                     selector_h - gap,
                 );
+                let mesh_edit = Rect::new(
+                    mesh_next.x - gap - edit_w,
+                    sel_y + gap * 0.5,
+                    edit_w,
+                    selector_h - gap,
+                );
                 let mesh_label = Rect::new(
                     mesh_prev.x + nav_w + gap * 0.5,
                     sel_y + gap * 0.5,
-                    (mesh_next.x - mesh_prev.x - nav_w - gap).max(24.0),
+                    (mesh_edit.x - mesh_prev.x - nav_w - gap).max(20.0),
                     selector_h - gap,
                 );
                 let mesh_text = if input.tex.mesh_count == 0 {
@@ -560,7 +577,13 @@ impl Layout {
                     Some(panel),
                     Some(header),
                     ops,
-                    (Some(mesh_prev), Some(mesh_next), Some(mesh_label), mesh_text),
+                    (
+                        Some(mesh_prev),
+                        Some(mesh_next),
+                        Some(mesh_edit),
+                        Some(mesh_label),
+                        mesh_text,
+                    ),
                     tex_rows,
                     visible,
                     footer,
@@ -571,7 +594,7 @@ impl Layout {
                     None,
                     None,
                     Vec::new(),
-                    (None, None, None, String::new()),
+                    (None, None, None, None, String::new()),
                     Vec::new(),
                     0,
                     None,
@@ -639,6 +662,32 @@ impl Layout {
             _ => (None, Vec::new()),
         };
 
+        // ---- 网格编辑菜单（隐藏 / 只看 / 改名 / 删除）----
+        let (mesh_menu, mesh_menu_items) = match input.mesh_menu {
+            Some(view) if !view.labels.is_empty() => {
+                let w = (220.0 * scale).min(width - 8.0 * scale);
+                let h = item_h * view.labels.len() as f32 + 4.0 * scale;
+                let x = view.anchor.0.min(width - w - 4.0 * scale).max(4.0 * scale);
+                let mut y = view.anchor.1;
+                if y + h > height - 4.0 * scale {
+                    y = (view.anchor.1 - h - item_h).max(toolbar_h + 4.0 * scale);
+                }
+                let rect = Rect::new(x, y, w, h);
+                let items = (0..view.labels.len())
+                    .map(|index| {
+                        Rect::new(
+                            rect.x + 2.0 * scale,
+                            rect.y + 2.0 * scale + index as f32 * item_h,
+                            w - 4.0 * scale,
+                            item_h,
+                        )
+                    })
+                    .collect();
+                (Some(rect), items)
+            }
+            _ => (None, Vec::new()),
+        };
+
         Layout {
             width,
             height,
@@ -658,8 +707,11 @@ impl Layout {
             tex_ops,
             tex_mesh_prev,
             tex_mesh_next,
+            tex_mesh_edit,
             tex_mesh_label,
             tex_mesh_text,
+            mesh_menu,
+            mesh_menu_items,
             tex_rows,
             tex_visible_rows,
             tex_footer,
@@ -696,6 +748,16 @@ impl Layout {
                 return Some(Hit::PickItem(index));
             }
         }
+        for (index, rect) in self.mesh_menu_items.iter().enumerate() {
+            if rect.contains(x, y) {
+                return Some(Hit::MeshMenuItem(index));
+            }
+        }
+        if let Some(menu) = self.mesh_menu {
+            if menu.contains(x, y) {
+                return None;
+            }
+        }
         if let Some(menu) = self.pick_menu {
             if menu.contains(x, y) {
                 return None;
@@ -722,6 +784,11 @@ impl Layout {
         if let Some(next) = self.tex_mesh_next {
             if next.contains(x, y) {
                 return Some(Hit::TexMeshNext);
+            }
+        }
+        if let Some(edit) = self.tex_mesh_edit {
+            if edit.contains(x, y) {
+                return Some(Hit::TexMeshEdit);
             }
         }
         for (op, rect, _) in &self.tex_ops {
@@ -1171,6 +1238,13 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
             canvas.text(small, next, "▶", TEXT, true);
             masks.push(next);
         }
+        if let Some(edit) = layout.tex_mesh_edit {
+            let hovered = layout.hover == Some(Hit::TexMeshEdit)
+                || layout.pressed == Some(Hit::TexMeshEdit);
+            canvas.fill(edit, if hovered { BTN_HOVER } else { BTN_BG });
+            canvas.text(small, edit, "编辑 ▾", TEXT, true);
+            masks.push(edit);
+        }
         if let Some(label) = layout.tex_mesh_label {
             canvas.text(small, label, &layout.tex_mesh_text, TEXT, true);
         }
@@ -1355,6 +1429,38 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(hint);
     }
 
+    // ---- 网格编辑菜单 ----
+    if let (Some(menu), Some(view)) = (layout.mesh_menu, input.mesh_menu) {
+        canvas.fill(menu, STATUS_BG);
+        canvas.fill(
+            Rect::new(menu.x, menu.y, menu.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        canvas.fill(
+            Rect::new(menu.x, menu.y + menu.h - scale.max(1.0), menu.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        for (index, rect) in layout.mesh_menu_items.iter().enumerate() {
+            let hovered = layout.hover == Some(Hit::MeshMenuItem(index));
+            if hovered {
+                canvas.fill(*rect, ROW_HOVER);
+            }
+            canvas.text(
+                small,
+                Rect::new(
+                    rect.x + 8.0 * scale,
+                    rect.y,
+                    rect.w - 10.0 * scale,
+                    rect.h,
+                ),
+                &view.labels[index],
+                if hovered { TEXT } else { TEXT_DIM },
+                false,
+            );
+        }
+        masks.push(menu);
+    }
+
     // ---- 正在编辑的部件提示（视口顶部居中）----
     if !input.edit_hint.is_empty() {
         let view_w = input.width as f32;
@@ -1534,6 +1640,7 @@ mod tests {
             timeline_info: "",
             rename: None,
             pick: None,
+            mesh_menu: None,
             edit_hint: "",
             hover: None,
             pressed: None,
