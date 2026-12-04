@@ -72,13 +72,17 @@ impl ButtonId {
     ];
 }
 
-/// 贴图面板顶部的两个动作。
+/// 贴图面板顶部的动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TexOp {
     /// 按文件名把目录里的贴图匹配到材质上。
     Auto,
     /// 清掉全部绑定。
     ClearAll,
+    /// 重命名选中行的部件（网格名）。
+    RenamePart,
+    /// 重命名选中行的材质。
+    RenameMaterial,
 }
 
 /// 一次命中测试的结果。
@@ -131,6 +135,13 @@ pub struct PanelView<'a> {
     pub labels: &'a [String],
 }
 
+/// 重命名输入框（模态）：只画框与光标，键盘输入由 GUI 事件循环喂进来。
+#[derive(Debug, Clone, Copy)]
+pub struct RenameView<'a> {
+    pub title: &'a str,
+    pub buffer: &'a str,
+}
+
 /// 布局输入：所有会改变控件尺寸或文字的状态都从这里进。
 pub struct LayoutInput<'a> {
     pub width: u32,
@@ -147,6 +158,8 @@ pub struct LayoutInput<'a> {
     pub status: &'a str,
     pub status_bad: bool,
     pub timeline_info: &'a str,
+    /// 重命名输入框；`None` 表示没打开。
+    pub rename: Option<RenameView<'a>>,
     pub hover: Option<Hit>,
     pub pressed: Option<Hit>,
 }
@@ -383,25 +396,34 @@ impl Layout {
                 let header = Rect::new(tex_x, toolbar_h, tex_w, header_h);
 
                 let gap = 6.0 * scale;
-                let ops_h = 34.0 * scale;
+                let ops_h = 64.0 * scale;
                 let ops_y = toolbar_h + header_h;
                 let btn_w = ((tex_w - gap * 3.0) / 2.0).max(24.0);
-                let btn_h = (ops_h - gap).max(16.0);
+                let btn_h = ((ops_h - gap * 2.0) / 2.0).max(14.0);
+                let row1 = ops_y + gap * 0.5;
+                let row2 = row1 + btn_h + gap * 0.5;
+                let left = tex_x + gap;
+                let right = left + btn_w + gap;
                 let ops = vec![
                     (
                         TexOp::Auto,
-                        Rect::new(tex_x + gap, ops_y + gap * 0.5, btn_w, btn_h),
+                        Rect::new(left, row1, btn_w, btn_h),
                         "自动匹配".to_string(),
                     ),
                     (
                         TexOp::ClearAll,
-                        Rect::new(
-                            tex_x + gap * 2.0 + btn_w,
-                            ops_y + gap * 0.5,
-                            btn_w,
-                            btn_h,
-                        ),
+                        Rect::new(right, row1, btn_w, btn_h),
                         "全部清除".to_string(),
+                    ),
+                    (
+                        TexOp::RenamePart,
+                        Rect::new(left, row2, btn_w, btn_h),
+                        "部件改名".to_string(),
+                    ),
+                    (
+                        TexOp::RenameMaterial,
+                        Rect::new(right, row2, btn_w, btn_h),
+                        "材质改名".to_string(),
                     ),
                 ];
 
@@ -1140,6 +1162,70 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(hint);
     }
 
+    // ---- 重命名输入框（模态，画在最上层）----
+    if let Some(rename) = &input.rename {
+        let view_w = input.width as f32;
+        let view_h = input.height as f32;
+        let box_w = (520.0 * scale).min(view_w * 0.82);
+        let box_h = 138.0 * scale;
+        let rect = Rect::new(
+            (view_w - box_w) * 0.5,
+            (view_h - box_h) * 0.5,
+            box_w,
+            box_h,
+        );
+        canvas.fill(rect, PANEL_BG);
+        canvas.fill(Rect::new(rect.x, rect.y, rect.w, scale.max(1.0)), PANEL_LINE);
+        canvas.fill(
+            Rect::new(rect.x, rect.y + rect.h - scale.max(1.0), rect.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        canvas.text(
+            font,
+            Rect::new(
+                rect.x + 14.0 * scale,
+                rect.y + 10.0 * scale,
+                rect.w - 28.0 * scale,
+                24.0 * scale,
+            ),
+            rename.title,
+            TEXT,
+            false,
+        );
+        let field = Rect::new(
+            rect.x + 14.0 * scale,
+            rect.y + 46.0 * scale,
+            rect.w - 28.0 * scale,
+            30.0 * scale,
+        );
+        canvas.fill(field, STATUS_BG);
+        canvas.text(
+            small,
+            Rect::new(
+                field.x + 8.0 * scale,
+                field.y,
+                field.w - 16.0 * scale,
+                field.h,
+            ),
+            &format!("{}▏", rename.buffer),
+            TEXT,
+            false,
+        );
+        canvas.text(
+            small,
+            Rect::new(
+                rect.x + 14.0 * scale,
+                rect.y + rect.h - 30.0 * scale,
+                rect.w - 28.0 * scale,
+                18.0 * scale,
+            ),
+            "Enter 确认 · Esc 取消 · Backspace 删除",
+            TEXT_DIM,
+            false,
+        );
+        masks.push(rect);
+    }
+
     let width = canvas.width;
     let height = canvas.height;
     Some((width, height, canvas.finish(&masks)))
@@ -1222,6 +1308,7 @@ mod tests {
             status: "",
             status_bad: false,
             timeline_info: "",
+            rename: None,
             hover: None,
             pressed: None,
         }

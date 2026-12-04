@@ -75,6 +75,9 @@ mod texmap;
 // 动作合并：与插件 `merge_animations` 工具共用同一份映射/改名逻辑。
 #[path = "../anim_merge.rs"]
 mod anim_merge;
+// 按部件拆分/改名：与插件导出共用同一份实现。
+#[path = "../parts.rs"]
+mod parts;
 
 mod viewport;
 
@@ -84,8 +87,7 @@ use std::time::Instant;
 
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
+use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};use winit::event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
@@ -512,6 +514,7 @@ fn main() {
         tex_scroll: 0,
         tex_selected: None,
         tex_rows: Vec::new(),
+        rename: None,
         tex_note: String::new(),
         status: String::new(),
         status_bad: false,
@@ -573,6 +576,38 @@ fn line_handler(proxy: EventLoopProxy<UserEvent>) -> LineHandler {
             None
         }
     })
+}
+
+/// 面板一行指向的部件：`(网格, 材质段)`。材质是绑定与实际修改的对象，网格/段
+/// 用于改名与状态显示。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TexTarget {
+    material: usize,
+    mesh: usize,
+    part: usize,
+}
+
+/// 重命名输入框的状态。部件与材质分开改：部件名是网格名（按部件拆分后就是部件
+/// 的身份），材质名是材质表的条目，两者用途不同。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RenameKind {
+    Part { mesh: usize, part: usize },
+    Material { index: usize },
+}
+
+#[derive(Debug, Clone)]
+struct RenameState {
+    kind: RenameKind,
+    buffer: String,
+}
+
+impl RenameState {
+    fn title(&self) -> &'static str {
+        match self.kind {
+            RenameKind::Part { .. } => "重命名部件（网格名）",
+            RenameKind::Material { .. } => "重命名材质",
+        }
+    }
 }
 
 struct ViewportApp {
@@ -642,9 +677,11 @@ struct ViewportApp {
     tex_scroll: usize,
     /// 当前选中的材质：拖一张图片进窗口时套给它。
     tex_selected: Option<usize>,
-    /// 面板行 → `(材质下标, 槽位)`。行的顺序由 `texture_rows` 决定，绘制、命中与
+    /// 面板行 → `(部件, 槽位)`。行的顺序由 `texture_rows` 决定，绘制、命中与
     /// 拖放共用这一份映射，避免「面板第 8 行」在不同地方各算一遍。
-    tex_rows: Vec<(usize, texmap::Slot)>,
+    tex_rows: Vec<(TexTarget, texmap::Slot)>,
+    /// 正在重命名的目标（`None` = 输入框没打开）。
+    rename: Option<RenameState>,
     /// 面板底部的一行结果（自动匹配结果 / 读不到的贴图）。
     tex_note: String,
     /// 状态条文字。导出结果、载入失败都写这里——视口没有别的输出窗口。
@@ -732,6 +769,7 @@ impl ViewportApp {
         self.doc_dir = dir;
         self.bindings = bindings;
         self.tex_selected = None;
+        self.rename = None;
         self.tex_scroll = 0;
         self.tex_note.clear();
         if let Some(gfx) = &mut self.gfx {
@@ -817,6 +855,7 @@ impl ViewportApp {
     }
 
     fn unload(&mut self) {
+        self.rename = None;
         if let Some(gfx) = &mut self.gfx {
             gfx.clear_scene();
         }
@@ -1451,7 +1490,7 @@ impl ViewportApp {
         self.tex_selected = self
             .tex_rows
             .iter()
-            .position(|(row_material, row_slot)| *row_material == material && *row_slot == slot);
+            .position(|(target, row_slot)| target.material == material && *row_slot == slot);
         self.tex_note = format!("已套用 {}", file_name_of(path));
         self.save_bindings();
         self.rebuild_scene(false);
@@ -1470,9 +1509,13 @@ impl ViewportApp {
 
     /// 弹对话框给某一行的槽位选图。
     fn pick_texture(&mut self, row: usize) {
-        let Some((material, slot)) = self.tex_rows.get(row).copied() else {
+        let Some((target, slot)) = self.tex_rows.get(row).copied() else {
             return;
         };
+        if target.material == usize::MAX {
+            self.set_status("这个部件还没有材质，先给资产补一个材质再配图", true);
+            return;
+        }
         let owner = hwnd_of_opt(self.window.as_deref());
         let initial = if self.doc_dir.as_os_str().is_empty() {
             self.dialog_root()
@@ -1484,18 +1527,24 @@ impl ViewportApp {
         else {
             return;
         };
-        self.assign_texture(material, slot, &path);
+        self.assign_texture(target.material, slot, &path);
     }
 
     /// 清掉某一行的绑定。素材自带的贴图会随之回退（不是删源文件）。
     fn clear_texture(&mut self, row: usize) {
-        let Some((material, slot)) = self.tex_rows.get(row).copied() else {
+        let Some((target, slot)) = self.tex_rows.get(row).copied() else {
             return;
         };
-        if !self.bindings.clear(material, slot) {
+        if target.material == usize::MAX || !self.bindings.clear(target.material, slot) {
             return;
         }
-        self.tex_note = format!("已清除「{}」的{}绑定", material, slot.label());
+        let name = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.materials.get(target.material))
+            .map(|material| material.name.clone())
+            .unwrap_or_else(|| format!("#{}", target.material));
+        self.tex_note = format!("已清除「{name}」的{}绑定", slot.label());
         self.save_bindings();
         self.rebuild_scene(false);
         self.set_status(format!("已清除{}绑定", slot.label()), false);
@@ -1609,23 +1658,28 @@ impl ViewportApp {
         }
     }
 
-    /// 面板里的行：每个材质 × 每个槽位一行。返回 `(显示文本, 行 → (材质, 槽位))`。
-    fn texture_rows(&self) -> (Vec<(String, String)>, Vec<(usize, texmap::Slot)>) {
+    /// 面板里的行：每个**部件** × 每个槽位一行。返回 `(显示文本, 行 → (部件, 槽位))`。
+    ///
+    /// 按部件而不是按材质：拆分后的资产每个部件有独立材质，面板就能给「同一个部件的
+    /// 七个槽位」逐项配置；未拆分的旧 AIR 会在行标签里带上材质名。
+    fn texture_rows(&self) -> (Vec<(String, String)>, Vec<(TexTarget, texmap::Slot)>) {
         let Some(doc) = &self.doc else {
             return (Vec::new(), Vec::new());
         };
         let mut rows: Vec<(String, String)> = Vec::new();
-        let mut ids: Vec<(usize, texmap::Slot)> = Vec::new();
-        for (index, material) in doc.materials.iter().enumerate() {
-            let name = if material.name.trim().is_empty() {
-                format!("#{index}")
+        let mut ids: Vec<(TexTarget, texmap::Slot)> = Vec::new();
+        for part in parts::parts_of(doc) {
+            let material = part.material.map(|index| index as usize);
+            let material_ref = material.and_then(|index| doc.materials.get(index));
+            let name = if part.label.trim().is_empty() {
+                format!("#{}", part.mesh)
             } else {
-                material.name.clone()
+                part.label.clone()
             };
             for slot in texmap::Slot::ALL {
-                let status = match self.bindings.get(index, slot) {
+                let status = match material.and_then(|index| self.bindings.get(index, slot)) {
                     Some(texture) => format!("✓ {}", file_name_of(Path::new(texture))),
-                    None => match slot.index(material) {
+                    None => match material_ref.and_then(|material| slot.index(material)) {
                         Some(texture_index) => doc
                             .textures
                             .get(texture_index as usize)
@@ -1635,7 +1689,14 @@ impl ViewportApp {
                     },
                 };
                 rows.push((name.clone(), format!("{}  {}", slot.label(), status)));
-                ids.push((index, slot));
+                ids.push((
+                    TexTarget {
+                        material: material.unwrap_or(usize::MAX),
+                        mesh: part.mesh,
+                        part: part.part,
+                    },
+                    slot,
+                ));
             }
         }
         (rows, ids)
@@ -1662,18 +1723,19 @@ impl ViewportApp {
             let (_, rows) = self.texture_rows();
             let selected = self.tex_selected.and_then(|row| rows.get(row).copied());
             let target = selected.or_else(|| {
-                rows.iter().copied().find(|(material, slot)| {
-                    self.bindings.get(*material, *slot).is_none()
+                rows.iter().copied().find(|(target, slot)| {
+                    target.material != usize::MAX
+                        && self.bindings.get(target.material, *slot).is_none()
                         && self
                             .doc
                             .as_ref()
-                            .and_then(|doc| doc.materials.get(*material))
+                            .and_then(|doc| doc.materials.get(target.material))
                             .map(|material| slot.index(material).is_none())
                             .unwrap_or(false)
                 })
             });
             match target {
-                Some((material, slot)) => self.assign_texture(material, slot, path),
+                Some((target, slot)) => self.assign_texture(target.material, slot, path),
                 None => self.set_status("所有槽位都已有贴图：先点一行再拖入即可替换", false),
             }
             return;
@@ -1950,9 +2012,16 @@ impl ViewportApp {
             }
             5 => {
                 self.selftest_shot("02-row-loaded");
-                // 可选的动作合并：必须在导出步骤（6..12）之前做，否则回读自检拿
-                // 「合并后的文档」去比「合并前的产物」，必然对不上。
+                // 可选的动作合并 / 重命名必须在导出步骤（6..12）之前做：导出产物要
+                // 反映合并与改名后的状态，回读自检也拿同一份文档比对。
                 self.selftest_merge_optional();
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_RENAME").is_some() {
+                    self.selftest_rename();
+                } else {
+                    self.selftest_note(
+                        "跳过重命名（未设置 ASSET3D_GUI_SELFTEST_RENAME）".to_string(),
+                    );
+                }
             }
             6 => self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportAir)),
             7 => {
@@ -1978,22 +2047,28 @@ impl ViewportApp {
                 self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::Textures));
             }
             14 => {
-                let rows = self
+                let visible = self
                     .layout
                     .as_ref()
                     .map(|layout| layout.tex_rows.len())
                     .unwrap_or(0);
-                let materials = self.doc.as_ref().map(|doc| doc.materials.len()).unwrap_or(0);
-                // 面板是「材质 × 槽位」：一个材质 7 行。
-                let expected = materials * texmap::Slot::ALL.len();
-                let ok = self.tex_open && rows > 0 && rows == expected;
+                // 行的总数来自 `texture_rows`（部件 × 槽位）；布局里只有可见行，
+                // 拿可见行对比总数会在材质多到需要滚动时误报。
+                let parts = self
+                    .doc
+                    .as_ref()
+                    .map(|doc| parts::parts_of(doc).len())
+                    .unwrap_or(0);
+                let total = self.tex_rows.len();
+                let expected = parts * texmap::Slot::ALL.len();
+                let ok = self.tex_open && visible > 0 && total == expected;
                 if !ok {
                     if let Some(selftest) = self.selftest.as_mut() {
                         selftest.failed = true;
                     }
                 }
                 self.selftest_note(format!(
-                    "贴图面板 open={} 可见材质行={rows} 材质总数={materials}（ok={ok}）",
+                    "贴图面板 open={} 可见行={visible} 总行={total} 部件={parts}（ok={ok}）",
                     self.tex_open
                 ));
                 self.selftest_shot("03-texture-panel");
@@ -2007,6 +2082,49 @@ impl ViewportApp {
             }
             _ => self.selftest_finish(),
         }
+    }
+
+    /// 自测里的重命名：和用户点「部件改名」走同一条 `confirm_rename` 路径。
+    fn selftest_rename(&mut self) {
+        let Some((mesh_index, part_index)) = self
+            .doc
+            .as_ref()
+            .and_then(|doc| parts::parts_of(doc).into_iter().next())
+            .map(|part| (part.mesh, part.part))
+        else {
+            self.selftest_note("重命名跳过：没有部件".to_string());
+            return;
+        };
+        let before = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.meshes.get(mesh_index))
+            .map(|mesh| mesh.name.clone())
+            .unwrap_or_default();
+        let new_name = format!("{before}-selftest");
+        self.start_rename(RenameKind::Part {
+            mesh: mesh_index,
+            part: part_index,
+        });
+        if let Some(state) = self.rename.as_mut() {
+            state.buffer = new_name.clone();
+        }
+        self.confirm_rename();
+        let after = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.meshes.get(mesh_index))
+            .map(|mesh| mesh.name.clone())
+            .unwrap_or_default();
+        let ok = after == new_name;
+        if !ok {
+            if let Some(selftest) = self.selftest.as_mut() {
+                selftest.failed = true;
+            }
+        }
+        self.selftest_note(format!(
+            "重命名部件：{before} → {after}（ok={ok}）"
+        ));
     }
 
     /// 自测里的可选动作合并：设了 `ASSET3D_GUI_SELFTEST_MERGE` 才跑。
@@ -2372,6 +2490,13 @@ impl ViewportApp {
         let tex_rows = self.texture_rows();
         let tex_footer = self.texture_footer();
         let (tex_labels, tex_ids) = tex_rows;
+        // 重命名框的标题/内容要活到 `input` 用完，先落到局部变量里。
+        let rename_title = self.rename.as_ref().map(|state| state.title());
+        let rename_buffer = self.rename.as_ref().map(|state| state.buffer.clone());
+        let rename_view = match (&rename_title, &rename_buffer) {
+            (Some(title), Some(buffer)) => Some(ui::RenameView { title, buffer }),
+            _ => None,
+        };
         let input = ui::LayoutInput {
             width,
             height,
@@ -2398,6 +2523,7 @@ impl ViewportApp {
             status: &self.status,
             status_bad: self.status_bad,
             timeline_info: &timeline_info,
+            rename: rename_view,
             hover: self.hover,
             pressed: self.pressed,
         };
@@ -2529,6 +2655,85 @@ impl ViewportApp {
             ui::Hit::TexClear(index) => self.clear_texture(index),
             ui::Hit::TexOp(ui::TexOp::Auto) => self.auto_match_textures(),
             ui::Hit::TexOp(ui::TexOp::ClearAll) => self.clear_all_textures(),
+            ui::Hit::TexOp(ui::TexOp::RenamePart) => match self.selected_target() {
+                Some((target, _)) => self.start_rename(RenameKind::Part {
+                    mesh: target.mesh,
+                    part: target.part,
+                }),
+                None => self.set_status("先点一行部件，再按「部件改名」", true),
+            },
+            ui::Hit::TexOp(ui::TexOp::RenameMaterial) => match self.selected_target() {
+                Some((target, _)) if target.material != usize::MAX => {
+                    self.start_rename(RenameKind::Material {
+                        index: target.material,
+                    })
+                }
+                _ => self.set_status("先点一行有材质的部件，再按「材质改名」", true),
+            },
+        }
+    }
+
+    /// 当前选中行 → 部件与槽位。
+    fn selected_target(&self) -> Option<(TexTarget, texmap::Slot)> {
+        self.tex_selected
+            .and_then(|row| self.tex_rows.get(row).copied())
+    }
+
+    /// 打开重命名输入框（初始值取当前名字，方便改一两个字）。
+    fn start_rename(&mut self, kind: RenameKind) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.set_status("先导入一个资产，再改名", true);
+            return;
+        };
+        let buffer = match kind {
+            RenameKind::Part { mesh, .. } => doc
+                .meshes
+                .get(mesh)
+                .map(|item| item.name.clone())
+                .unwrap_or_default(),
+            RenameKind::Material { index } => doc
+                .materials
+                .get(index)
+                .map(|item| item.name.clone())
+                .unwrap_or_default(),
+        };
+        self.rename = Some(RenameState { kind, buffer });
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 确认重命名：改 `AirDoc` 里的名字（会被导出带上），失败保持输入框打开。
+    fn confirm_rename(&mut self) {
+        let Some(state) = self.rename.clone() else {
+            return;
+        };
+        let outcome = {
+            let Some(doc) = self.doc.as_mut() else {
+                return;
+            };
+            let name = state.buffer.trim().to_string();
+            match state.kind {
+                RenameKind::Part { mesh, part } => parts::rename_part(doc, mesh, part, &name),
+                RenameKind::Material { index } => parts::rename_material(doc, index, &name),
+            }
+        };
+        match outcome {
+            Ok(()) => {
+                let name = state.buffer.trim().to_string();
+                self.rename = None;
+                self.tex_note = format!("已改名为「{name}」");
+                self.rebuild_scene(false);
+                self.set_status(format!("已改名为「{name}」，导出 AIR 会带上新名字"), false);
+            }
+            Err(err) => self.set_status(format!("重命名失败：{err}"), true),
+        }
+    }
+
+    fn cancel_rename(&mut self) {
+        if self.rename.take().is_some() {
+            self.set_status("已取消重命名", false);
+            self.ui_dirty = true;
+            self.redraw();
         }
     }
 
@@ -3075,7 +3280,38 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                         ..
                     },
                 ..
-            } => match logical_key.as_ref() {
+            } => {
+                // 重命名输入框是模态的：先吃掉键盘，别让 `T`/`O` 之类的快捷键把资产
+                // 换掉。winit 的 `Key::Character` 已经带好输入法结果，直接追加即可。
+                if self.rename.is_some() {
+                    match logical_key.as_ref() {
+                        Key::Named(NamedKey::Escape) => self.cancel_rename(),
+                        Key::Named(NamedKey::Enter) => self.confirm_rename(),
+                        Key::Named(NamedKey::Backspace) => {
+                            if let Some(state) = self.rename.as_mut() {
+                                state.buffer.pop();
+                            }
+                            self.ui_dirty = true;
+                            self.redraw();
+                        }
+                        Key::Character(text) => {
+                            let printable: String =
+                                text.chars().filter(|ch| !ch.is_control()).collect();
+                            if !printable.is_empty() {
+                                if let Some(state) = self.rename.as_mut() {
+                                    if state.buffer.chars().count() < 96 {
+                                        state.buffer.push_str(&printable);
+                                    }
+                                }
+                                self.ui_dirty = true;
+                                self.redraw();
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                match logical_key.as_ref() {
                 Key::Character("o") | Key::Character("O") => self.ask_for_file(),
                 // 贴图面板：`T` 开合，`M` 按文件名自动匹配（白模上色的两步）。
                 Key::Character("t") | Key::Character("T") => {
@@ -3111,7 +3347,8 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                     }
                 }
                 _ => {}
-            },
+                }
+            }
             _ => {}
         }
     }

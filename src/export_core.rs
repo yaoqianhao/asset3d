@@ -14,6 +14,12 @@ use crate::air::AirDoc;
 use crate::air_bin;
 use crate::util::{self, Container};
 
+// 按部件拆分与插件主程序共用同一份实现。这里用 `#[path]` 引入而不是 `crate::parts`：
+// `export_core` 会被多个离线小工具以 `#[path]` 复用，它们各自没有 `mod parts`，
+// 用相对路径引入才能让所有消费者都编得过。
+#[path = "parts.rs"]
+mod parts;
+
 /// 一次导出实际落盘的文件：绝对路径 + 字节数。
 #[derive(Debug, Clone)]
 pub struct Exported {
@@ -63,6 +69,8 @@ pub fn import_doc(source: &Path) -> Result<AirDoc, String> {
             crate::gltf::import(&mut doc, &bytes, &hint, true, true, &mut fetch)?;
         }
     }
+    // 分块资产按部件拆成独立网格 + 独立材质：与插件工具、视口保持同一口径。
+    parts::split_by_parts(&mut doc);
     doc.finalize();
     Ok(doc)
 }

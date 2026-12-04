@@ -199,6 +199,8 @@ pub fn parse(path: &Path) -> Result<(AirDoc, PathBuf), String> {
             crate::fbx::import(&mut doc, &bytes, &hint, true, true, &mut fetch)?
         }
     }
+    // 分块资产按部件拆开：视口的贴图面板与导出都按「部件 × 槽位」组织。
+    crate::parts::split_by_parts(&mut doc);
     Ok((doc, dir))
 }
 

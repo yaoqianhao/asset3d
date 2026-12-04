@@ -843,7 +843,28 @@ pub fn apply(
     // 各留一份，否则面板与引擎看到的「这张图是干嘛的」会错。
     let mut cache: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
     for binding in bindings.iter() {
-        if binding.material >= doc.materials.len() {
+        // 按部件拆分后材质下标会变（每个部件克隆一份），旧 sidecar 里的下标可能已经
+        // 指向另一个部件。名字还在：下标对不上名字时就按名字重定位，避免绑错部件。
+        let mut slot_material = binding.material;
+        if doc
+            .materials
+            .get(slot_material)
+            .map(|material| {
+                !binding.material_name.is_empty()
+                    && !material.name.is_empty()
+                    && material.name != binding.material_name
+            })
+            .unwrap_or(false)
+        {
+            if let Some(found) = doc
+                .materials
+                .iter()
+                .position(|material| material.name == binding.material_name)
+            {
+                slot_material = found;
+            }
+        }
+        if slot_material >= doc.materials.len() {
             report.failed.push(format!(
                 "材质 #{} 不存在（{}）",
                 binding.material, binding.texture
@@ -868,11 +889,11 @@ pub fn apply(
             Some(index) => {
                 binding
                     .slot
-                    .set_index(&mut doc.materials[binding.material], index);
+                    .set_index(&mut doc.materials[slot_material], index);
                 // 自发光贴图要能看见：glTF 的 emissiveFactor 默认是黑的（0,0,0），
                 // 只绑图不抬系数的话贴图会被乘成黑色，用户会以为「贴了没反应」。
                 if binding.slot == Slot::Emissive {
-                    let material = &mut doc.materials[binding.material];
+                    let material = &mut doc.materials[slot_material];
                     if material.emissive_factor.iter().all(|value| *value <= 0.0) {
                         material.emissive_factor = [1.0, 1.0, 1.0];
                     }

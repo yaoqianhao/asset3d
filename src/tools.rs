@@ -1071,6 +1071,9 @@ fn load(
             .map_err(ToolError::fail)?;
         }
     }
+    // 分块资产（一张网格挂多个材质段）按部件拆开：引擎侧是按部件加载贴图的，
+    // 拆开之后每个部件才有独立的材质，可以单独配图。
+    crate::parts::split_by_parts(&mut doc);
     doc.finalize();
     Ok((rel, doc))
 }

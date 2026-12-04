@@ -25,6 +25,7 @@ mod air;
 mod air_bin;
 mod anim_merge;
 mod command;
+mod parts;
 mod export_core;
 mod fbx;
 mod gltf;
