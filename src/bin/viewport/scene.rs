@@ -92,6 +92,8 @@ pub struct ScenePart {
     pub index_start: u32,
     pub index_count: u32,
     pub material: Material,
+    /// 这一段来自哪个网格（贴图面板切换/高亮与调试用）。
+    pub mesh: usize,
 }
 
 impl Material {
@@ -410,6 +412,7 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
                     index_start: start,
                     index_count: count,
                     material,
+                    mesh: mesh_index as usize,
                 });
             }
         };

@@ -107,6 +107,8 @@ struct GpuPart {
     index_count: u32,
     /// 多个分区共用同一材质时指向同一份 bind group。
     bind: Arc<wgpu::BindGroup>,
+    /// 来自哪个网格（显示/隐藏按它过滤）。
+    mesh: usize,
 }
 
 /// 上传到 GPU 的一份场景。
@@ -208,6 +210,8 @@ pub struct Gfx {
     skeleton: Option<SkeletonLines>,
     /// 「正在编辑的部件」高亮框：12 条边，世界坐标，线框画法。
     selection_box: Option<(wgpu::Buffer, u32)>,
+    /// 预览里隐藏的网格（只影响显示，不影响导出）。
+    hidden_meshes: std::collections::HashSet<usize>,
     skeleton_visible: bool,
     /// 时间轴覆盖层管线与常驻缓冲。
     timeline_pipeline: wgpu::RenderPipeline,
@@ -842,6 +846,7 @@ impl Gfx {
             skeleton_pipeline,
             skeleton: None,
             selection_box: None,
+            hidden_meshes: std::collections::HashSet::new(),
             skeleton_visible: false,
             timeline_pipeline,
             timeline: Timeline {
@@ -1031,12 +1036,12 @@ impl Gfx {
                 index_start: part.index_start,
                 index_count: part.index_count,
                 bind,
+                mesh: part.mesh,
             });
         }
 
         self.scene = Some(GpuScene {
-            vertices,
-            indices,
+            vertices,            indices,
             parts,
             bones,
             index_count: scene.indices.len() as u32,
@@ -1088,6 +1093,11 @@ impl Gfx {
 
     pub fn set_skeleton_visible(&mut self, visible: bool) {
         self.skeleton_visible = visible;
+    }
+
+    /// 设置预览里隐藏的网格集合（空集合 = 全部显示）。只影响绘制，不影响导出。
+    pub fn set_hidden_meshes(&mut self, hidden: std::collections::HashSet<usize>) {
+        self.hidden_meshes = hidden;
     }
 
     /// 高亮「正在编辑的部件」：传世界空间 AABB，画一个橙色线框；`None` 清掉。
@@ -1395,7 +1405,9 @@ impl Gfx {
                     // 一个分区一个 draw call：换材质只换 bind group，不重建管线、
                     // 不重传缓冲。几十个材质的资产也就是几十次切换，肉眼无感。
                     for part in &scene.parts {
-                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                        if self.hidden_meshes.contains(&part.mesh) {
+                            continue;
+                        }                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
                         pass.draw_indexed(
                             part.index_start..part.index_start + part.index_count,
                             0,

@@ -83,6 +83,10 @@ pub enum TexOp {
     RenamePart,
     /// 重命名选中行的材质。
     RenameMaterial,
+    /// 预览里隐藏 / 显示当前网格。
+    ToggleVisible,
+    /// 预览里只显示当前网格（再点恢复）。
+    IsolateMesh,
 }
 
 /// 一次命中测试的结果。
@@ -129,6 +133,9 @@ pub struct TexView<'a> {
     pub mesh_name: &'a str,
     pub mesh_index: usize,
     pub mesh_count: usize,
+    /// 当前网格在预览里是否被隐藏 / 是否处于「只看此件」。
+    pub mesh_hidden: bool,
+    pub mesh_isolated: bool,
     /// 面板底部说明（绑定条数 / 自动保存位置）。空串表示不显示。
     pub footer: &'a str,
 }
@@ -433,12 +440,13 @@ impl Layout {
                 let header = Rect::new(tex_x, toolbar_h, tex_w, header_h);
 
                 let gap = 6.0 * scale;
-                let ops_h = 64.0 * scale;
+                let ops_h = 96.0 * scale;
                 let ops_y = toolbar_h + header_h;
                 let btn_w = ((tex_w - gap * 3.0) / 2.0).max(24.0);
-                let btn_h = ((ops_h - gap * 2.0) / 2.0).max(14.0);
+                let btn_h = ((ops_h - gap * 3.0) / 3.0).max(14.0);
                 let row1 = ops_y + gap * 0.5;
                 let row2 = row1 + btn_h + gap * 0.5;
+                let row3 = row2 + btn_h + gap * 0.5;
                 let left = tex_x + gap;
                 let right = left + btn_w + gap;
                 let ops = vec![
@@ -461,6 +469,24 @@ impl Layout {
                         TexOp::RenameMaterial,
                         Rect::new(right, row2, btn_w, btn_h),
                         "材质改名".to_string(),
+                    ),
+                    (
+                        TexOp::ToggleVisible,
+                        Rect::new(left, row3, btn_w, btn_h),
+                        if input.tex.mesh_hidden {
+                            "显示此件".to_string()
+                        } else {
+                            "隐藏此件".to_string()
+                        },
+                    ),
+                    (
+                        TexOp::IsolateMesh,
+                        Rect::new(right, row3, btn_w, btn_h),
+                        if input.tex.mesh_isolated {
+                            "恢复全显".to_string()
+                        } else {
+                            "只看此件".to_string()
+                        },
                     ),
                 ];
 
@@ -1499,6 +1525,8 @@ mod tests {
                 mesh_name: "",
                 mesh_index: 0,
                 mesh_count: 0,
+                mesh_hidden: false,
+                mesh_isolated: false,
                 footer: "",
             },
             status: "",
@@ -1666,6 +1694,8 @@ mod tests {
             mesh_name: "body",
             mesh_index: 0,
             mesh_count: 1,
+            mesh_hidden: false,
+            mesh_isolated: false,
             footer: "0 条绑定",
         };
         let layout = Layout::compute(&state);
@@ -1712,6 +1742,8 @@ mod tests {
             mesh_name: "body",
             mesh_index: 0,
             mesh_count: 1,
+            mesh_hidden: false,
+            mesh_isolated: false,
             footer: "",
         };
         let layout = Layout::compute(&state);
@@ -1728,6 +1760,8 @@ mod tests {
             mesh_name: "",
             mesh_index: 0,
             mesh_count: 0,
+            mesh_hidden: false,
+            mesh_isolated: false,
             footer: "",
         };
         let layout = Layout::compute(&closed);

@@ -517,6 +517,8 @@ fn main() {
         rename: None,
         tex_pick: None,
         tex_mesh: 0,
+        hidden_meshes: std::collections::HashSet::new(),
+        isolate_mesh: false,
         mesh_bounds: Vec::new(),
         tex_note: String::new(),
         status: String::new(),
@@ -701,6 +703,10 @@ struct ViewportApp {
     tex_pick: Option<TexPickState>,
     /// 当前编辑哪个网格（按 mesh 分组后，面板只显示这一个网格的槽位）。
     tex_mesh: usize,
+    /// 预览里隐藏的网格（只影响显示，导出仍包含全部）。
+    hidden_meshes: std::collections::HashSet<usize>,
+    /// 是否处于「只看此件」。
+    isolate_mesh: bool,
     /// 每个网格的世界空间包围盒，用来在预览里画「正在编辑」的高亮框。
     mesh_bounds: Vec<(usize, [f32; 3], [f32; 3])>,
     /// 面板底部的一行结果（自动匹配结果 / 读不到的贴图）。
@@ -796,6 +802,8 @@ impl ViewportApp {
         self.tex_note.clear();
         // 换资产后从第一个网格开始编辑：旧的 mesh 下标可能已经越界。
         self.tex_mesh = 0;
+        self.hidden_meshes.clear();
+        self.isolate_mesh = false;
         if let Some(gfx) = &mut self.gfx {
             gfx.set_scene(&scene);
         }
@@ -1453,7 +1461,51 @@ impl ViewportApp {
             .map(|(_, min, max)| (*min, *max));
         if let Some(gfx) = &mut self.gfx {
             gfx.set_selection_box(bounds);
+            gfx.set_hidden_meshes(self.hidden_meshes.clone());
         }
+        self.redraw();
+    }
+
+    /// 当前网格的「隐藏 / 显示」切换。
+    fn toggle_mesh_visible(&mut self) {
+        self.isolate_mesh = false;
+        if !self.hidden_meshes.remove(&self.tex_mesh) {
+            self.hidden_meshes.insert(self.tex_mesh);
+        }
+        let label = self.mesh_label();
+        let action = if self.hidden_meshes.contains(&self.tex_mesh) {
+            "隐藏"
+        } else {
+            "显示"
+        };
+        self.after_visibility_change(format!("预览已{action}「{label}」（导出不受影响）"));
+    }
+
+    /// 「只看此件」：隐藏其它所有网格；再点恢复全显。
+    fn isolate_current_mesh(&mut self) {
+        if self.isolate_mesh {
+            self.isolate_mesh = false;
+            self.hidden_meshes.clear();
+            self.after_visibility_change("已恢复显示全部网格".to_string());
+            return;
+        }
+        let count = self.mesh_count();
+        if count == 0 {
+            return;
+        }
+        self.isolate_mesh = true;
+        self.hidden_meshes = (0..count).filter(|mesh| *mesh != self.tex_mesh).collect();
+        let label = self.mesh_label();
+        self.after_visibility_change(format!("只看「{label}」，其余 {} 个网格已隐藏", count - 1));
+    }
+
+    fn after_visibility_change(&mut self, text: String) {
+        if let Some(gfx) = &mut self.gfx {
+            gfx.set_hidden_meshes(self.hidden_meshes.clone());
+        }
+        self.tex_note = text.clone();
+        self.set_status(text, false);
+        self.ui_dirty = true;
         self.redraw();
     }
 
@@ -1930,6 +1982,13 @@ impl ViewportApp {
         if self.doc.is_none() {
             return "先导入一个白模".to_string();
         }
+        if !self.hidden_meshes.is_empty() {
+            return format!(
+                "预览隐藏 {} 个网格（导出不受影响）· {} 条绑定",
+                self.hidden_meshes.len(),
+                self.bindings.len()
+            );
+        }
         if self.bindings.is_empty() {
             "点「选图」或把图片拖到某一行".to_string()
         } else {
@@ -2256,6 +2315,28 @@ impl ViewportApp {
                         "跳过网格切换（未设置 ASSET3D_GUI_SELFTEST_MESH）".to_string(),
                     );
                 }
+                // 可选：隐藏指定网格后截图，用来核实「被外层挡住的内层材质」。
+                // 支持逗号分隔的多个下标，例如 `15,16`。
+                if let Some(raw) = std::env::var_os("ASSET3D_GUI_SELFTEST_HIDE") {
+                    let indices: Vec<usize> = raw
+                        .to_string_lossy()
+                        .split(',')
+                        .filter_map(|item| item.trim().parse::<usize>().ok())
+                        .filter(|index| *index < self.mesh_count())
+                        .collect();
+                    if indices.is_empty() {
+                        self.selftest_note("隐藏网格：下标无效，已跳过".to_string());
+                    } else {
+                        for index in &indices {
+                            self.hidden_meshes.insert(*index);
+                        }
+                        let label = self.mesh_label();
+                        self.after_visibility_change(format!(
+                            "预览已隐藏网格 {indices:?}（当前选中「{label}」）"
+                        ));
+                        self.selftest_note(format!("隐藏网格 {indices:?} 后截图"));
+                    }
+                }
             }
             6 => self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::ExportAir)),
             7 => {
@@ -2314,6 +2395,14 @@ impl ViewportApp {
                     self.selftest_shot("04-merged-actions");
                 } else {
                     self.selftest_note("未纳入动作合并，跳过 04 截图".to_string());
+                }
+            }
+            16 => {
+                // 隐藏截图放到下一拍：同一拍里改完就抓，抓到的还是上一帧。
+                if std::env::var_os("ASSET3D_GUI_SELFTEST_HIDE").is_some() {
+                    self.selftest_shot("02c-hidden");
+                } else {
+                    self.selftest_note("未设置隐藏网格，跳过 02c 截图".to_string());
                 }
             }
             _ => self.selftest_finish(),
@@ -2865,6 +2954,8 @@ impl ViewportApp {
                 mesh_name: &mesh_name,
                 mesh_index: self.tex_mesh,
                 mesh_count: self.mesh_count(),
+                mesh_hidden: self.hidden_meshes.contains(&self.tex_mesh),
+                mesh_isolated: self.isolate_mesh,
                 footer: &tex_footer,
             },
             popup: self.popup_open,
@@ -3022,6 +3113,8 @@ impl ViewportApp {
             ui::Hit::PickItem(index) => self.apply_pick_item(index),
             ui::Hit::TexMeshPrev => self.cycle_mesh(-1),
             ui::Hit::TexMeshNext => self.cycle_mesh(1),
+            ui::Hit::TexOp(ui::TexOp::ToggleVisible) => self.toggle_mesh_visible(),
+            ui::Hit::TexOp(ui::TexOp::IsolateMesh) => self.isolate_current_mesh(),
             ui::Hit::TexClear(index) => self.clear_texture(index),
             ui::Hit::TexOp(ui::TexOp::Auto) => self.auto_match_textures(),
             ui::Hit::TexOp(ui::TexOp::ClearAll) => self.clear_all_textures(),

@@ -175,15 +175,24 @@ pub fn import(
         texture_of_image.insert(image_index as u32, index);
     }
 
+    let mut metallic_defaulted = 0usize;
     for (material_index, material) in g.array("materials").iter().enumerate() {
-        let built = build_material(
+        let (built, defaulted) = build_material(
             &g,
             material,
             material_index as u32,
             &texture_of_image,
             &mut doc.textures,
         );
+        if defaulted {
+            metallic_defaulted += 1;
+        }
         doc.materials.push(built);
+    }
+    if metallic_defaulted > 0 {
+        doc.note(format!(
+            "{metallic_defaulted} 个材质没写 metallicFactor、也没有金属/粗糙度贴图，已按非金属（metallic=0）处理：照规范默认 1.0 会把皮肤/布料渲染成深色金属。需要金属请让源文件显式写 metallicFactor"
+        ));
     }
 
     // ---- 网格 ----
@@ -1034,7 +1043,7 @@ fn build_material(
     index: u32,
     texture_of_image: &HashMap<u32, u32>,
     textures: &mut Vec<AirTexture>,
-) -> AirMaterial {
+) -> (AirMaterial, bool) {
     let pbr = material.get("pbrMetallicRoughness");
     let base = pbr
         .and_then(|p| p.get("baseColorFactor"))
@@ -1047,10 +1056,11 @@ fn build_material(
             out
         })
         .unwrap_or([1.0, 1.0, 1.0, 1.0]);
-    let metallic = pbr
-        .and_then(|p| p.get("metallicFactor"))
-        .and_then(Value::as_f64)
-        .unwrap_or(1.0) as f32;
+    let metallic =
+        pbr.and_then(|p| p.get("metallicFactor"))
+            .and_then(Value::as_f64)
+            .map(|value| value as f32)
+            .unwrap_or(1.0);
     let roughness = pbr
         .and_then(|p| p.get("roughnessFactor"))
         .and_then(Value::as_f64)
@@ -1066,6 +1076,14 @@ fn build_material(
         pbr.and_then(|p| p.get("metallicRoughnessTexture")),
         texture_of_image,
     );
+    // glTF 规范里 `metallicFactor` 缺省是 1.0，但实务中漏写这个字段的皮肤/布料资产
+    // 很多；照规范渲染会把它们当纯金属（没有漫反射、整体发黑），用户会以为「贴图
+    // 没生效」。这里对「没写 factor、没有 ORM 贴图、但有基色贴图」的材质按非金属
+    // 处理，并把这一次偏离记进 issue，导出时也按非金属写回 AIR。
+    let metallic_defaulted = pbr.and_then(|p| p.get("metallicFactor")).is_none()
+        && base_color_texture.is_some()
+        && metallic_roughness_texture.is_none();
+    let metallic = if metallic_defaulted { 0.0 } else { metallic };
     let normal_texture = resolve_texture(g, material.get("normalTexture"), texture_of_image);
     let occlusion_texture = resolve_texture(g, material.get("occlusionTexture"), texture_of_image);
     let emissive_texture = resolve_texture(g, material.get("emissiveTexture"), texture_of_image);
@@ -1128,7 +1146,7 @@ fn build_material(
             }
         }
     }
-    material_out
+    (material_out, metallic_defaulted)
 }
 
 fn build_skin(
@@ -1409,6 +1427,67 @@ mod tests {
         let (result, notes) = read_one(&json);
         assert_eq!(result.expect("正常 accessor 应当读成功").len(), 1);
         assert!(notes.is_empty(), "正常读取不该有降级记录：{notes:?}");
+    }
+
+    /// 缺省 `metallicFactor` 的皮肤/布料材质：按非金属兜底，避免被渲染成深色金属。
+    #[test]
+    fn missing_metallic_factor_with_base_color_texture_defaults_to_non_metal() {
+        let json = json!({
+            "materials": [{
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+            }],
+            "textures": [{ "source": 0 }],
+            "images": [{ "uri": "skin.png" }]
+        });
+        let notes = std::cell::RefCell::new(Vec::new());
+        let g = Gltf { json: &json, notes };
+        let mut map = HashMap::new();
+        map.insert(0u32, 0u32);
+        let mut textures = Vec::new();
+        let (material, defaulted) =
+            build_material(&g, &json["materials"][0], 0, &map, &mut textures);
+        assert!(defaulted, "缺省 metallicFactor + 基色贴图应走非金属兜底");
+        assert_eq!(material.metallic, 0.0);
+    }
+
+    /// 显式 `metallicFactor` 与打包 ORM 贴图都要尊重，不能被兜底改写。
+    #[test]
+    fn explicit_metallic_factor_and_mr_texture_are_preserved() {
+        let json = json!({
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "metallicFactor": 1.0,
+                    "baseColorTexture": { "index": 0 }
+                }
+            }, {
+                "pbrMetallicRoughness": {
+                    "baseColorTexture": { "index": 1 },
+                    "metallicRoughnessTexture": { "index": 2 }
+                }
+            }, {
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 3 } }
+            }],
+            "textures": [{ "source": 0 }, { "source": 1 }, { "source": 2 }, { "source": 3 }],
+            "images": [{ "uri": "a.png" }, { "uri": "b.png" }, { "uri": "c.png" }, { "uri": "d.png" }]
+        });
+        let notes = std::cell::RefCell::new(Vec::new());
+        let g = Gltf { json: &json, notes };
+        let mut map = HashMap::new();
+        for index in 0..4u32 {
+            map.insert(index, index);
+        }
+        let mut textures = Vec::new();
+        let (explicit, defaulted) =
+            build_material(&g, &json["materials"][0], 0, &map, &mut textures);
+        assert!(!defaulted);
+        assert_eq!(explicit.metallic, 1.0);
+        let (packed, defaulted) =
+            build_material(&g, &json["materials"][1], 1, &map, &mut textures);
+        assert!(!defaulted, "有 ORM 贴图时贴图通道说了算");
+        let (skin, defaulted) =
+            build_material(&g, &json["materials"][2], 2, &map, &mut textures);
+        assert!(defaulted);
+        assert_eq!(skin.metallic, 0.0);
     }
 
     /// `count` 天文数字必须在分配前拦住：照它 with_capacity 会 OOM abort，
