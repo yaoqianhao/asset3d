@@ -507,8 +507,83 @@ fn pick_file(
     Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
 }
 
-fn write_all(handle: isize, bytes: &[u8]) -> bool {
-    let mut written: u32 = 0;
+/// 目录选择对话框：给「合并动作目录」用（动作包通常是一整个文件夹）。
+///
+/// `GetOpenFileNameW` 不能选目录，这里用 `SHBrowseForFolderW`。返回的 PIDL 必须用
+/// `CoTaskMemFree` 释放，路径缓冲用 32K 宽字符（长路径也够）。
+pub fn pick_folder(owner: isize, title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
+    #[repr(C)]
+    struct BrowseInfoW {
+        owner: isize,
+        root: *mut core::ffi::c_void,
+        display_name: *mut u16,
+        title: *const u16,
+        flags: u32,
+        callback: usize,
+        callback_data: isize,
+        image: i32,
+    }
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+    const BIF_EDITBOX: u32 = 0x0000_0010;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+
+    // 初始目录要先转成 PIDL；失败就退回「我的电脑」。
+    let mut root: *mut core::ffi::c_void = std::ptr::null_mut();
+    if let Some(dir) = initial_dir {
+        let wide_dir = wide(&dir.to_string_lossy());
+        unsafe {
+            SHParseDisplayName(wide_dir.as_ptr(), std::ptr::null_mut(), &mut root, 0, std::ptr::null_mut());
+        }
+    }
+    let title = wide(title);
+    let info = BrowseInfoW {
+        owner,
+        root,
+        display_name: std::ptr::null_mut(),
+        title: title.as_ptr(),
+        flags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+        callback: 0,
+        callback_data: 0,
+        image: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&info as *const BrowseInfoW as *const core::ffi::c_void) };
+    if !root.is_null() {
+        unsafe { CoTaskMemFree(root) };
+    }
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32 * 1024];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, buffer.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl) };
+    if ok == 0 {
+        return None;
+    }
+    let length = buffer.iter().position(|unit| *unit == 0).unwrap_or(0);
+    if length == 0 {
+        return None;
+    }
+    Some(PathBuf::from(String::from_utf16_lossy(&buffer[..length])))
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn SHBrowseForFolderW(info: *const core::ffi::c_void) -> *mut core::ffi::c_void;    fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, path: *mut u16) -> i32;
+    fn SHParseDisplayName(
+        name: *const u16,
+        bind_ctx: *mut core::ffi::c_void,
+        pidl: *mut *mut core::ffi::c_void,
+        attributes_in: u32,
+        attributes_out: *mut u32,
+    ) -> i32;
+}
+
+#[link(name = "ole32")]
+extern "system" {
+    fn CoTaskMemFree(pointer: *mut core::ffi::c_void);
+}
+
+fn write_all(handle: isize, bytes: &[u8]) -> bool {    let mut written: u32 = 0;
     let ok = unsafe {
         WriteFile(
             handle,

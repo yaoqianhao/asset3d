@@ -517,6 +517,7 @@ fn main() {
         rename: None,
         tex_pick: None,
         mesh_menu: None,
+        merge_menu: None,
         tex_mesh: 0,
         hidden_meshes: std::collections::HashSet::new(),
         isolate_mesh: false,
@@ -711,6 +712,8 @@ struct ViewportApp {
     tex_pick: Option<TexPickState>,
     /// 网格编辑菜单（`None` = 没打开）。
     mesh_menu: Option<MeshMenuState>,
+    /// 「合并动作」菜单（`None` = 没打开）。
+    merge_menu: Option<MeshMenuState>,
     /// 当前编辑哪个网格（按 mesh 分组后，面板只显示这一个网格的槽位）。
     tex_mesh: usize,
     /// 预览里隐藏的网格（只影响显示，导出仍包含全部）。
@@ -902,6 +905,7 @@ impl ViewportApp {
         self.rename = None;
         self.tex_pick = None;
         self.mesh_menu = None;
+        self.merge_menu = None;
         if let Some(gfx) = &mut self.gfx {
             gfx.clear_scene();
         }
@@ -1268,7 +1272,7 @@ impl ViewportApp {
             }
             ui::ButtonId::ExportLoader => self.export_loader(),
             // 把另一个动作文件的动作并进当前骨骼网格体（可反复点，逐个并入）。
-            ui::ButtonId::MergeActions => self.merge_actions(),
+            ui::ButtonId::MergeActions => self.open_merge_menu(),
         }
     }
 
@@ -1705,6 +1709,11 @@ impl ViewportApp {
 
     /// 改完绑定后重建场景：相机与播放头保留，只换几何 / 材质 / 贴图。
     fn rebuild_scene(&mut self, refit: bool) {
+        // 先释放旧场景再建新的：大贴图资产（8192 / 9 张）新旧两份同时常驻会直接
+        // 把显存打爆，而旧场景在重建期间本来也会被整份替换。
+        if let Some(gfx) = &mut self.gfx {
+            gfx.clear_scene();
+        }
         let mut scene = match self.build_scene() {
             Ok(scene) => scene,
             Err(err) => {
@@ -1986,11 +1995,105 @@ impl ViewportApp {
         self.set_status("已清除全部贴图绑定", false);
     }
 
-    /// 把另一个动作文件的动作并进当前骨骼网格体。
-    ///
-    /// 交互刻意做成「一次一个文件、可重复」：动作包通常一堆小文件，多选对话框要
-    /// 处理 Win32 的多选缓冲格式，而逐个并入既能看清每次的结果、也不用一次选全。
-    fn merge_actions(&mut self) {
+    /// 打开「合并动作」菜单：选单个文件，或整个动作目录一次并完。
+    fn open_merge_menu(&mut self) {
+        if self.doc.is_none() {
+            self.set_status("先导入一个骨骼网格体，再合并动作", true);
+            return;
+        }
+        let anchor = self
+            .layout
+            .as_ref()
+            .and_then(|layout| {
+                layout
+                    .buttons
+                    .iter()
+                    .find(|(id, _, _)| *id == ui::ButtonId::MergeActions)
+                    .map(|(_, rect, _)| (rect.x, rect.y + rect.h))
+            })
+            .unwrap_or((0.0, 0.0));
+        self.merge_menu = Some(MeshMenuState {
+            anchor,
+            labels: vec![
+                "合并动作文件…".to_string(),
+                "合并动作目录…".to_string(),
+            ],
+        });
+        self.mesh_menu = None;
+        self.tex_pick = None;
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    fn apply_merge_menu_item(&mut self, index: usize) {
+        self.merge_menu = None;
+        match index {
+            0 => self.merge_actions_file(),
+            1 => self.merge_actions_folder(),
+            _ => {}
+        }
+    }
+
+    /// 合并动作目录：递归收集 FBX / GLB / GLTF / VRM / AIR，逐个并入后只重建一次场景。
+    fn merge_actions_folder(&mut self) {
+        if self.doc.is_none() {
+            self.set_status("先导入一个骨骼网格体，再合并动作", true);
+            return;
+        }
+        let owner = hwnd_of_opt(self.window.as_deref());
+        let initial = if self.doc_dir.as_os_str().is_empty() {
+            self.dialog_root()
+        } else {
+            Some(self.doc_dir.clone())
+        };
+        let Some(dir) = win32::pick_folder(owner, "选择动作包目录", initial.as_deref()) else {
+            return;
+        };
+        let mut files = Vec::new();
+        collect_action_files(&dir, 0, &mut files);
+        files.sort();
+        if files.is_empty() {
+            self.set_status(
+                format!("{} 里没有动作文件（.fbx/.glb/.gltf/.vrm/.air.bin/.air.json）", dir.display()),
+                true,
+            );
+            return;
+        }
+        let before = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.animations.len())
+            .unwrap_or(0);
+        let mut merged = 0usize;
+        let mut failed = Vec::new();
+        for file in &files {
+            match self.merge_into_doc(file) {
+                Ok(_) => merged += 1,
+                Err(err) => failed.push(format!("{}：{err}", file_name_of(file))),
+            }
+        }
+        self.rebuild_scene(false);
+        self.emit_state();
+        let after = self
+            .doc
+            .as_ref()
+            .map(|doc| doc.animations.len())
+            .unwrap_or(0);
+        let mut text = format!(
+            "合并动作目录：{} 个文件，成功并入 {merged} 个，动作 {before} → {after} 条",
+            files.len()
+        );
+        if !failed.is_empty() {
+            text.push_str(&format!("；{} 个失败（{}）", failed.len(), failed.join("；")));
+        }
+        self.tex_note = text.clone();
+        self.set_status(text, !failed.is_empty());
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    /// 选单个动作文件合并（原来的「合并动作」行为）。
+    fn merge_actions_file(&mut self) {
         if self.current.is_none() {
             self.set_status("先导入一个骨骼网格体，再合并动作", true);
             return;
@@ -2021,6 +2124,15 @@ impl ViewportApp {
     ///
     /// 抽出来是为了自测能直接调用——模态对话框一弹，无人值守就卡死了。
     fn merge_from_path(&mut self, path: &Path) -> Result<String, String> {
+        let text = self.merge_into_doc(path)?;
+        self.rebuild_scene(false);
+        self.emit_state();
+        Ok(text)
+    }
+
+    /// 只把动作并进文档，不重建场景——批量合并 31 个动作时，逐个重建会把整套贴图
+    /// 反复解码/上传，显存直接打爆（`Queue::write_texture: Not enough memory left`）。
+    fn merge_into_doc(&mut self, path: &Path) -> Result<String, String> {
         if self.doc.is_none() {
             return Err("先导入一个骨骼网格体，再合并动作".to_string());
         }
@@ -2030,8 +2142,6 @@ impl ViewportApp {
             let doc = self.doc.as_mut().ok_or("先导入一个骨骼网格体")?;
             anim_merge::merge_into(doc, &source, &name)?
         };
-        self.rebuild_scene(false);
-        self.emit_state();
         let total = self
             .doc
             .as_ref()
@@ -2517,6 +2627,11 @@ impl ViewportApp {
                 self.selftest_expect(SelfTestTarget::Button(ui::ButtonId::Textures));
             }
             14 => {
+                // 面板刚打开时可能还没重绘（大资产一帧要几百毫秒）；主动刷一次布局，
+                // 否则读到的是「打开之前」的行表。
+                if self.tex_open {
+                    self.refresh_ui();
+                }
                 let visible = self
                     .layout
                     .as_ref()
@@ -2714,30 +2829,49 @@ impl ViewportApp {
     ///
     /// 路径必须与底模同一套骨架；并入后动作数必须变多，否则记失败。
     fn selftest_merge_optional(&mut self) {
-        let Some(path) = std::env::var_os("ASSET3D_GUI_SELFTEST_MERGE") else {
+        let Some(raw) = std::env::var_os("ASSET3D_GUI_SELFTEST_MERGE") else {
             self.selftest_note("跳过合并动作（未设置 ASSET3D_GUI_SELFTEST_MERGE）".to_string());
             return;
         };
+        // 支持分号分隔的多个动作文件，一次把一整套动作包并进来。
+        let paths: Vec<PathBuf> = raw
+            .to_string_lossy()
+            .split(';')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(PathBuf::from)
+            .collect();
         let before = self
             .doc
             .as_ref()
             .map(|doc| doc.animations.len())
             .unwrap_or(0);
-        let outcome = self.merge_from_path(Path::new(&path));
+        let mut ok = true;
+        for path in &paths {
+            if let Err(err) = self.merge_into_doc(path) {
+                ok = false;
+                self.selftest_note(format!("合并 {:?} 失败：{err}", path));
+                break;
+            }
+        }
+        // 批量合并只在最后重建一次场景，避免逐个合并时反复解码/上传贴图。
+        self.rebuild_scene(false);
+        self.emit_state();
         let after = self
             .doc
             .as_ref()
             .map(|doc| doc.animations.len())
             .unwrap_or(0);
-        let ok = outcome.is_ok() && after > before;
+        let ok = ok && after > before;
         if !ok {
             if let Some(selftest) = self.selftest.as_mut() {
                 selftest.failed = true;
             }
         }
         self.selftest_note(format!(
-            "合并动作 {:?}：{before} 条 → {after} 条（ok={ok}）",
-            path
+            "合并动作：{} 个文件，{} 条 → {after} 条（ok={ok}）",
+            paths.len(),
+            before
         ));
     }
 
@@ -3116,6 +3250,15 @@ impl ViewportApp {
             }),
             _ => None,
         };
+        let merge_menu_anchor = self.merge_menu.as_ref().map(|menu| menu.anchor);
+        let merge_menu_labels = self.merge_menu.as_ref().map(|menu| menu.labels.clone());
+        let merge_menu_view = match (&merge_menu_anchor, &merge_menu_labels) {
+            (Some(anchor), Some(labels)) => Some(ui::PickView {
+                anchor: *anchor,
+                labels,
+            }),
+            _ => None,
+        };
         let input = ui::LayoutInput {
             width,
             height,
@@ -3150,6 +3293,7 @@ impl ViewportApp {
             rename: rename_view,
             pick: pick_view,
             mesh_menu: mesh_menu_view,
+            merge_menu: merge_menu_view,
             edit_hint: &edit_hint,
             hover: self.hover,
             pressed: self.pressed,
@@ -3195,9 +3339,25 @@ impl ViewportApp {
             return;
         }
 
-        // 网格编辑菜单展开时同理：点菜单外第一下只收菜单。
-        if self.mesh_menu.is_some() {
+        // 「合并动作」菜单：点菜单外只收菜单。
+        if self.merge_menu.is_some() {
             self.ui_capture = true;
+            match self.hit_at(x, y) {
+                Some(hit @ ui::Hit::MergeMenuItem(_)) => {
+                    self.pressed = Some(hit);
+                }
+                _ => {
+                    self.merge_menu = None;
+                    self.pressed = None;
+                }
+            }
+            self.ui_dirty = true;
+            self.redraw();
+            return;
+        }
+
+        // 网格编辑菜单展开时同理：点菜单外第一下只收菜单。
+        if self.mesh_menu.is_some() {            self.ui_capture = true;
             match self.hit_at(x, y) {
                 Some(hit @ ui::Hit::MeshMenuItem(_)) => {
                     self.pressed = Some(hit);
@@ -3318,6 +3478,7 @@ impl ViewportApp {
             ui::Hit::TexMeshNext => self.cycle_mesh(1),
             ui::Hit::TexMeshEdit => self.open_mesh_menu(),
             ui::Hit::MeshMenuItem(index) => self.apply_mesh_menu_item(index),
+            ui::Hit::MergeMenuItem(index) => self.apply_merge_menu_item(index),
             ui::Hit::TexOp(ui::TexOp::ToggleVisible) => self.toggle_mesh_visible(),
             ui::Hit::TexOp(ui::TexOp::IsolateMesh) => self.isolate_current_mesh(),
             ui::Hit::TexClear(index) => self.clear_texture(index),
@@ -4002,6 +4163,9 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                     } else if self.mesh_menu.take().is_some() {
                         self.ui_dirty = true;
                         self.redraw();
+                    } else if self.merge_menu.take().is_some() {
+                        self.ui_dirty = true;
+                        self.redraw();
                     } else {
                         self.unload()
                     }
@@ -4109,6 +4273,25 @@ fn hash_path(path: &Path) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
+}
+
+/// 递归收集动作文件（FBX / GLB / GLTF / VRM / AIR），供「合并动作目录」用。
+/// 深度上限 4 层，避免误选到很深的目录时扫太久。
+fn collect_action_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_action_files(&path, depth + 1, out);
+        } else if is_asset_path(&path.to_string_lossy()) {
+            out.push(path);
+        }
+    }
 }
 
 /// 裸路径参数是否像个 3D 资产：`ASSET_FILTER` 里认的扩展名，忽略大小写。

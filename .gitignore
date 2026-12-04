@@ -12,3 +12,6 @@ target/
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 生成的资产包（体积大，不入库）
+/packages/

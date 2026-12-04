@@ -114,6 +114,8 @@ pub enum Hit {
     TexMeshEdit,
     /// 网格编辑菜单的第 `n` 项。
     MeshMenuItem(usize),
+    /// 「合并动作」菜单的第 `n` 项（0=选文件，1=选目录）。
+    MergeMenuItem(usize),
 }
 
 /// 贴图面板里的一行：材质 + 两个按钮。绘制与命中测试共用同一份矩形。
@@ -192,6 +194,8 @@ pub struct LayoutInput<'a> {
     pub pick: Option<PickView<'a>>,
     /// 网格编辑菜单；`None` 表示没打开。
     pub mesh_menu: Option<PickView<'a>>,
+    /// 「合并动作」菜单；`None` 表示没打开。
+    pub merge_menu: Option<PickView<'a>>,
     /// 视口左上角的一行提示（「正在编辑：xxx」）；空串不画。
     pub edit_hint: &'a str,
     pub hover: Option<Hit>,
@@ -227,6 +231,9 @@ pub struct Layout {
     /// 网格编辑菜单：整块矩形 + 每项矩形。
     pub mesh_menu: Option<Rect>,
     pub mesh_menu_items: Vec<Rect>,
+    /// 「合并动作」菜单：整块矩形 + 每项矩形。
+    pub merge_menu: Option<Rect>,
+    pub merge_menu_items: Vec<Rect>,
     pub tex_rows: Vec<TexRowLayout>,
     pub tex_visible_rows: usize,
     pub tex_footer: Option<String>,
@@ -688,6 +695,32 @@ impl Layout {
             _ => (None, Vec::new()),
         };
 
+        // ---- 「合并动作」菜单（选文件 / 选目录）----
+        let (merge_menu, merge_menu_items) = match input.merge_menu {
+            Some(view) if !view.labels.is_empty() => {
+                let w = (240.0 * scale).min(width - 8.0 * scale);
+                let h = item_h * view.labels.len() as f32 + 4.0 * scale;
+                let x = view.anchor.0.min(width - w - 4.0 * scale).max(4.0 * scale);
+                let mut y = view.anchor.1;
+                if y + h > height - 4.0 * scale {
+                    y = (view.anchor.1 - h - item_h).max(toolbar_h + 4.0 * scale);
+                }
+                let rect = Rect::new(x, y, w, h);
+                let items = (0..view.labels.len())
+                    .map(|index| {
+                        Rect::new(
+                            rect.x + 2.0 * scale,
+                            rect.y + 2.0 * scale + index as f32 * item_h,
+                            w - 4.0 * scale,
+                            item_h,
+                        )
+                    })
+                    .collect();
+                (Some(rect), items)
+            }
+            _ => (None, Vec::new()),
+        };
+
         Layout {
             width,
             height,
@@ -712,6 +745,8 @@ impl Layout {
             tex_mesh_text,
             mesh_menu,
             mesh_menu_items,
+            merge_menu,
+            merge_menu_items,
             tex_rows,
             tex_visible_rows,
             tex_footer,
@@ -748,12 +783,22 @@ impl Layout {
                 return Some(Hit::PickItem(index));
             }
         }
+        for (index, rect) in self.merge_menu_items.iter().enumerate() {
+            if rect.contains(x, y) {
+                return Some(Hit::MergeMenuItem(index));
+            }
+        }
         for (index, rect) in self.mesh_menu_items.iter().enumerate() {
             if rect.contains(x, y) {
                 return Some(Hit::MeshMenuItem(index));
             }
         }
         if let Some(menu) = self.mesh_menu {
+            if menu.contains(x, y) {
+                return None;
+            }
+        }
+        if let Some(menu) = self.merge_menu {
             if menu.contains(x, y) {
                 return None;
             }
@@ -1429,6 +1474,38 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(hint);
     }
 
+    // ---- 「合并动作」菜单 ----
+    if let (Some(menu), Some(view)) = (layout.merge_menu, input.merge_menu) {
+        canvas.fill(menu, STATUS_BG);
+        canvas.fill(
+            Rect::new(menu.x, menu.y, menu.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        canvas.fill(
+            Rect::new(menu.x, menu.y + menu.h - scale.max(1.0), menu.w, scale.max(1.0)),
+            PANEL_LINE,
+        );
+        for (index, rect) in layout.merge_menu_items.iter().enumerate() {
+            let hovered = layout.hover == Some(Hit::MergeMenuItem(index));
+            if hovered {
+                canvas.fill(*rect, ROW_HOVER);
+            }
+            canvas.text(
+                small,
+                Rect::new(
+                    rect.x + 8.0 * scale,
+                    rect.y,
+                    rect.w - 10.0 * scale,
+                    rect.h,
+                ),
+                &view.labels[index],
+                if hovered { TEXT } else { TEXT_DIM },
+                false,
+            );
+        }
+        masks.push(menu);
+    }
+
     // ---- 网格编辑菜单 ----
     if let (Some(menu), Some(view)) = (layout.mesh_menu, input.mesh_menu) {
         canvas.fill(menu, STATUS_BG);
@@ -1641,6 +1718,7 @@ mod tests {
             rename: None,
             pick: None,
             mesh_menu: None,
+            merge_menu: None,
             edit_hint: "",
             hover: None,
             pressed: None,

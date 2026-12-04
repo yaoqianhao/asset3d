@@ -17,6 +17,14 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：合并动作目录 + 批量合并修复
+
+- 「合并动作」按钮改成菜单：**合并动作文件…** / **合并动作目录…**。目录模式递归收集 FBX / GLB / GLTF / VRM / AIR，一次全部并入。
+- 批量合并只在最后重建一次场景，并在重建前 `clear_scene()` 释放旧贴图：此前 31 个动作逐个重建会把 9 张 4K 贴图反复上传，直接 `Queue::write_texture: Not enough memory left`。
+- 动作包通用 take 名（`Unreal Take` / `Take 001` / `Scene` / `mixamo.com`）在单动作源文件里改用文件名，合并后是 `TwinSword_Idle` 而不是 `Unreal Take (2)…`。
+- 单测 +2：通用 take 名回退文件名、有意义的名字保持不变。
+- 实测：`default_male_wardrobe_shape.glb`（17 网格 / 17 材质 / 22 贴图）+ `Animation/Inplace` 31 个 FBX → AIR 31 条动作（名称即文件名）、6231 条轨道，回读自检一致；产物见 `packages/`。
+
 ### 新增：网格菜单（编辑外壳网格）
 
 - 贴图面板的网格选择条新增 **编辑 ▾** 菜单：隐藏/显示此件、只看此件、重命名此件、**删除此网格**、**删除其它网格**（只留当前）、恢复全部显示。
