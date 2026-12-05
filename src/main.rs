@@ -82,6 +82,9 @@ enum Mode {
         root: String,
         asset: Option<String>,
     },
+    /// `--air-json <source> [--out <file>]`：把资产导入成 AIR v2 JSON
+    /// （验证流水线用，不进入宿主会话）。
+    AirJson { source: String, out: Option<String> },
 }
 
 /// 参数互斥 / 缺值：退出码 2（与 `getopt` 系工具的约定一致，脚本里判得出来）。
@@ -112,6 +115,9 @@ fn main() {
         Mode::Standalone { root, asset } => {
             std::process::exit(run_standalone(&root, asset.as_deref()));
         }
+        Mode::AirJson { source, out } => {
+            std::process::exit(run_air_json(&source, out.as_deref()));
+        }
         Mode::Session => {
             let host = Arc::new(Host::new());
             let wire = host.wire();
@@ -130,6 +136,8 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
     let mut manifest = false;
     let mut standalone: Option<String> = None;
     let mut asset: Option<String> = None;
+    let mut air_json: Option<String> = None;
+    let mut out: Option<String> = None;
     let mut pipe = false;
     let mut index = 0;
     while index < argv.len() {
@@ -158,6 +166,23 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
                 standalone = Some(value);
                 index += 2;
             }
+            "--air-json" => {
+                let value = argv
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .cloned()
+                    .ok_or_else(|| "--air-json 需要一个资产路径".to_string())?;
+                air_json = Some(value);
+                index += 2;
+            }
+            "--out" => {
+                let value = argv
+                    .get(index + 1)
+                    .cloned()
+                    .ok_or_else(|| "--out 需要一个输出路径".to_string())?;
+                out = Some(value);
+                index += 2;
+            }
             "--path" => {
                 let value = argv
                     .get(index + 1)
@@ -178,6 +203,15 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
         }
     }
 
+    if let Some(source) = air_json {
+        if manifest || standalone.is_some() || pipe {
+            return Err("--air-json 不能与 --manifest / --standalone / --pipe 同时使用".to_string());
+        }
+        return Ok(Mode::AirJson { source, out });
+    }
+    if out.is_some() {
+        return Err("--out 只在 --air-json 下有意义".to_string());
+    }
     if manifest {
         if standalone.is_some() || pipe {
             return Err("--manifest 不能与 --standalone / --pipe 同时使用".to_string());
@@ -201,6 +235,42 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
             Ok(Mode::Session)
         }
     }
+}
+
+/// `--air-json`：导入 + `finalize`，写 AIR v2 JSON（验证流水线用）。
+fn run_air_json(source: &str, out: Option<&str>) -> i32 {
+    let path = std::path::Path::new(source);
+    let doc = match crate::export_core::import_doc(path) {
+        Ok(doc) => doc,
+        Err(err) => {
+            eprintln!("asset3d: 导入 `{source}` 失败：{err}");
+            return 1;
+        }
+    };
+    let text = match serde_json::to_string_pretty(&doc) {
+        Ok(text) => text,
+        Err(err) => {
+            eprintln!("asset3d: 序列化 AIR 失败：{err}");
+            return 1;
+        }
+    };
+    if let Some(out) = out {
+        if let Err(err) = std::fs::write(out, &text) {
+            eprintln!("asset3d: 写 `{out}` 失败：{err}");
+            return 1;
+        }
+        println!(
+            "AIR v2 JSON → {out}（{} 网格 / {} 软链 / {} 碰撞 / {} 换装组 / {} 表情）",
+            doc.meshes.len(),
+            doc.soft_chains.len(),
+            doc.colliders.len(),
+            doc.garment_groups.len(),
+            doc.expressions.len()
+        );
+    } else {
+        println!("{text}");
+    }
+    0
 }
 
 /// `--standalone`：本地只读渲染一遍视图，把描述树打到 stdout。
