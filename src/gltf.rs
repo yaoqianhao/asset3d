@@ -263,6 +263,18 @@ pub fn import(
         merged.aabb_min = [f32::INFINITY; 3];
         merged.aabb_max = [f32::NEG_INFINITY; 3];
         let mut skinned = false;
+        // AIR v2：逐 primitive 收集 morph 增量（顶点顺序与合并后的 AirMesh 一致）。
+        let target_names: Vec<String> = mesh_json
+            .pointer("/extras/targetNames")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let mesh_weights: Vec<f32> = mesh_json
+            .get("weights")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_f64).map(|v| v as f32).collect())
+            .unwrap_or_default();
+        let mut morph_chunks: Vec<(usize, Vec<Vec<[f32; 3]>>)> = Vec::new();
 
         for (prim_index, primitive) in primitives.iter().enumerate() {
             let attributes = primitive.get("attributes").cloned().unwrap_or(Value::Null);
@@ -286,6 +298,23 @@ pub fn import(
             let uv_index = attributes.get("TEXCOORD_0").and_then(Value::as_u64);
             let uvs_local =
                 uv_index.and_then(|index| g.read_vec(&buffers, index, 2, true).ok());
+
+            // 该 primitive 的 morph 增量（缺 target 时补 0）
+            let mut chunk: Vec<Vec<[f32; 3]>> = Vec::new();
+            if let Some(targets) = primitive.get("targets").and_then(Value::as_array) {
+                for target in targets {
+                    let deltas = target
+                        .get("POSITION")
+                        .and_then(Value::as_u64)
+                        .and_then(|ix| g.read_vec(&buffers, ix, 3, false).ok())
+                        .unwrap_or_default();
+                    let mut values: Vec<[f32; 3]> =
+                        deltas.into_iter().map(|d| [d[0], d[1], d[2]]).collect();
+                    values.resize(positions_local.len(), [0.0; 3]);
+                    chunk.push(values);
+                }
+            }
+            morph_chunks.push((positions_local.len(), chunk));
 
             let base = merged.positions.len() as u32;
             // 顶点保持 mesh 局部空间：节点变换由 AirNode 的 TRS 表达，引擎按父链累乘。
@@ -426,6 +455,72 @@ pub fn import(
         merged.source_triangle_count = merged.source_face_count;
         merged.skin = if skinned { skin_for_mesh } else { None };
         let mesh_slot = doc.meshes.len() as u32;
+        // AIR v2：把各 primitive 的 morph 增量拼成整网格，并按名字去重成表达式。
+        let target_count = morph_chunks.iter().map(|(_, c)| c.len()).max().unwrap_or(0);
+        if target_count > 0 {
+            let mut names = target_names.clone();
+            names.resize(target_count, String::new());
+            for (i, name) in names.iter_mut().enumerate() {
+                if name.is_empty() {
+                    *name = format!("target{i}");
+                }
+            }
+            let mut targets = Vec::with_capacity(target_count);
+            for t in 0..target_count {
+                let mut deltas = Vec::with_capacity(merged.positions.len());
+                for (count, chunk) in &morph_chunks {
+                    match chunk.get(t) {
+                        Some(values) => deltas.extend_from_slice(values),
+                        None => deltas.extend(std::iter::repeat([0.0f32; 3]).take(*count)),
+                    }
+                }
+                targets.push(AirMorphTarget {
+                    name: names[t].clone(),
+                    positions: deltas,
+                    ..Default::default()
+                });
+            }
+            let mut default_weights = mesh_weights.clone();
+            default_weights.resize(target_count, 0.0);
+            let mesh_index = doc.meshes.len() as u32;
+            doc.morph_sets.push(AirMorphSet {
+                mesh: mesh_index,
+                targets,
+                default_weights,
+            });
+            for (t, name) in names.iter().enumerate() {
+                let kind = if name.starts_with("shape_") {
+                    "shape"
+                } else if name.starts_with("nh_body") || name.starts_with("body_") {
+                    "body"
+                } else if name.starts_with("facs_") {
+                    "arkit"
+                } else {
+                    "arkit"
+                };
+                if let Some(expr) = doc.expressions.iter_mut().find(|e| e.name == *name) {
+                    expr.targets.push(AirExpressionTarget {
+                        mesh: mesh_index,
+                        target: t as u32,
+                        weight: 1.0,
+                    });
+                } else {
+                    doc.expressions.push(AirExpression {
+                        name: name.clone(),
+                        kind: kind.to_string(),
+                        targets: vec![AirExpressionTarget {
+                            mesh: mesh_index,
+                            target: t as u32,
+                            weight: 1.0,
+                        }],
+                        min: 0.0,
+                        max: 1.0,
+                        ..Default::default()
+                    });
+                }
+            }
+        }
+
         doc.meshes.push(merged);
         doc.nodes[node_index].mesh = Some(mesh_slot);
         doc.nodes[node_index].skin = if skinned { skin_for_node } else { None };
@@ -1279,6 +1374,11 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
             duration: 0.0,
             tracks: Vec::new(),
         };
+        let mut morph_clip = AirMorphAnimation {
+            name: clip.name.clone(),
+            duration: 0.0,
+            tracks: Vec::new(),
+        };
         for channel in animation
             .get("channels")
             .and_then(Value::as_array)
@@ -1294,7 +1394,7 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
-            if !matches!(property.as_str(), "translation" | "rotation" | "scale") {
+            if !matches!(property.as_str(), "translation" | "rotation" | "scale" | "weights") {
                 continue;
             }
             let Some(sampler) = channel
@@ -1309,6 +1409,65 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
                 .and_then(Value::as_str)
                 .unwrap_or("LINEAR");
             let components = if property == "rotation" { 4 } else { 3 };
+
+            if property == "weights" {
+                // morph 权重通道：output 是「关键帧 × 形状数」的扁平 SCALAR。
+                let Some(mesh) = doc.nodes.get(node as usize).and_then(|n| n.mesh) else {
+                    continue;
+                };
+                let Some(set) = doc.morph_sets.iter().find(|s| s.mesh == mesh) else {
+                    continue;
+                };
+                let target_count = set.targets.len();
+                if target_count == 0 {
+                    continue;
+                }
+                let Some(input) = sampler.get("input").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let Some(output) = sampler.get("output").and_then(Value::as_u64) else {
+                    continue;
+                };
+                let times: Vec<f32> = match g.read_scalars(buffers, input, 1, false) {
+                    Ok(rows) => rows.iter().map(|row| row[0]).collect(),
+                    Err(err) => {
+                        doc.note(format!("动画 `{}` 的 morph 时间轴读取失败：{err}", clip.name));
+                        continue;
+                    }
+                };
+                let values = match g.read_scalars(buffers, output, 1, false) {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        doc.note(format!("动画 `{}` 的 morph 权重读取失败：{err}", clip.name));
+                        continue;
+                    }
+                };
+                if values.len() < times.len() * target_count {
+                    doc.note(format!(
+                        "动画 `{}` 的 morph 权重数量 {} 少于 关键帧 × 形状数 {}",
+                        clip.name,
+                        values.len(),
+                        times.len() * target_count
+                    ));
+                    continue;
+                }
+                for target in 0..target_count {
+                    let weights: Vec<f32> = (0..times.len())
+                        .map(|frame| values[frame * target_count + target][0])
+                        .collect();
+                    morph_clip.tracks.push(AirMorphTrack {
+                        mesh,
+                        target: target as u32,
+                        times: times.clone(),
+                        weights,
+                        interpolation: air_interpolation(interpolation).to_string(),
+                    });
+                }
+                if let Some(last) = times.last() {
+                    morph_clip.duration = morph_clip.duration.max(*last);
+                }
+                continue;
+            }
 
             let Some(input) = sampler.get("input").and_then(Value::as_u64) else {
                 continue;
@@ -1375,6 +1534,9 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
         }
         if !clip.tracks.is_empty() {
             doc.animations.push(clip);
+        }
+        if !morph_clip.tracks.is_empty() {
+            doc.morph_animations.push(morph_clip);
         }
     }
 }
@@ -1663,4 +1825,193 @@ mod tests {
             doc.issues
         );
     }
+
+    /// 最小 GLB：一个三角形 + 一个 morph target + targetNames。
+    fn glb_with_one_morph() -> Vec<u8> {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let deltas: [[f32; 3]; 3] = [[0.0, 0.0, 0.001], [0.0, 0.0, 0.001], [0.0, 0.0, 0.001]];
+        let indices: [u16; 3] = [0, 1, 2];
+        let mut bin = Vec::new();
+        for p in positions {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let d_offset = bin.len();
+        for d in deltas {
+            for v in d {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": idx_offset },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": d_offset, "byteLength": 36 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3" }
+            ],
+            "meshes": [{
+                "name": "face",
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1,
+                    "targets": [{ "POSITION": 2 }]
+                }],
+                "extras": { "targetNames": ["eyeBlinkLeft"] }
+            }],
+            "nodes": [{ "name": "face", "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        let mut json_bytes = serde_json::to_vec(&json).expect("json");
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn gltf_morph_targets_fill_air_v2() {
+        let bytes = glb_with_one_morph();
+        let mut doc = AirDoc::new("glb", "morph.glb");
+        let mut fetch = |_: &str| None;
+        import(&mut doc, &bytes, "morph.glb", false, false, &mut fetch).expect("import");
+        assert_eq!(doc.morph_sets.len(), 1, "{:?}", doc.issues);
+        let set = &doc.morph_sets[0];
+        assert_eq!(set.targets.len(), 1);
+        assert_eq!(set.targets[0].name, "eyeBlinkLeft");
+        assert_eq!(set.targets[0].positions.len(), 3);
+        assert_eq!(doc.expressions.len(), 1);
+        assert_eq!(doc.expressions[0].name, "eyeBlinkLeft");
+        assert_eq!(doc.expressions[0].targets[0].mesh, 0);
+    }
+
+
+    /// 最小 GLB：三角形 + 一个 morph target + 一条 morph 权重动画（0→1）。
+    fn glb_with_one_morph_animation() -> Vec<u8> {
+        let positions: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let deltas: [[f32; 3]; 3] = [[0.0, 0.0, 0.001], [0.0, 0.0, 0.001], [0.0, 0.0, 0.001]];
+        let indices: [u16; 3] = [0, 1, 2];
+        let times: [f32; 2] = [0.0, 1.0];
+        let weights: [f32; 2] = [0.0, 1.0];
+        let mut bin = Vec::new();
+        for p in positions {
+            for v in p {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let idx_offset = bin.len();
+        for i in indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let d_offset = bin.len();
+        for d in deltas {
+            for v in d {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let t_offset = bin.len();
+        for t in times {
+            bin.extend_from_slice(&t.to_le_bytes());
+        }
+        let w_offset = bin.len();
+        for w in weights {
+            bin.extend_from_slice(&w.to_le_bytes());
+        }
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": idx_offset },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": d_offset, "byteLength": 36 },
+                { "buffer": 0, "byteOffset": t_offset, "byteLength": 8 },
+                { "buffer": 0, "byteOffset": w_offset, "byteLength": 8 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR" }
+            ],
+            "meshes": [{
+                "name": "face",
+                "primitives": [{
+                    "attributes": { "POSITION": 0 },
+                    "indices": 1,
+                    "targets": [{ "POSITION": 2 }]
+                }],
+                "extras": { "targetNames": ["eyeBlinkLeft"] }
+            }],
+            "nodes": [{ "name": "face", "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0,
+            "animations": [{
+                "name": "blink",
+                "samplers": [{ "input": 3, "output": 4, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 0, "path": "weights" } }]
+            }]
+        });
+        let mut json_bytes = serde_json::to_vec(&json).expect("json");
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json_bytes);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn gltf_morph_animation_fills_air_morph_animations() {
+        let bytes = glb_with_one_morph_animation();
+        let mut doc = AirDoc::new("glb", "blink.glb");
+        let mut fetch = |_: &str| None;
+        import(&mut doc, &bytes, "blink.glb", true, false, &mut fetch).expect("import");
+        assert_eq!(doc.morph_animations.len(), 1, "{:?}", doc.issues);
+        let clip = &doc.morph_animations[0];
+        assert_eq!(clip.name, "blink");
+        assert_eq!(clip.tracks.len(), 1);
+        assert_eq!(clip.tracks[0].mesh, 0);
+        assert_eq!(clip.tracks[0].target, 0);
+        assert_eq!(clip.tracks[0].times, vec![0.0, 1.0]);
+        assert_eq!(clip.tracks[0].weights, vec![0.0, 1.0]);
+    }
+
 }

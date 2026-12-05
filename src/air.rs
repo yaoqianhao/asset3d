@@ -12,8 +12,12 @@
 
 use serde::{Deserialize, Serialize};
 
+#[path = "air_v2.rs"]
+pub mod air_v2;
+pub use air_v2::*;
+
 /// AIR 结构版本。字段增删必须升版本：消费方据此拒绝未知布局。
-pub const AIR_VERSION: u32 = 1;
+pub const AIR_VERSION: u32 = 2;
 
 /// 一次导入的完整产出。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -36,6 +40,30 @@ pub struct AirDoc {
     pub skins: Vec<AirSkin>,
     #[serde(default)]
     pub animations: Vec<AirAnimation>,
+    /// AIR v2：morph target（按 mesh 索引）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub morph_sets: Vec<AirMorphSet>,
+    /// AIR v2：表情预设（按名字驱动）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expressions: Vec<AirExpression>,
+    /// AIR v2：命名表（ARKit52 / 捏脸 / 体型）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expression_presets: Vec<AirExpressionPreset>,
+    /// AIR v2：morph 权重动画（与节点 TRS 动画分开）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub morph_animations: Vec<AirMorphAnimation>,
+    /// AIR v2：发束 / 裙摆 / 衣摆软链。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub soft_chains: Vec<AirSoftChain>,
+    /// AIR v2：物理碰撞胶囊。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colliders: Vec<AirCollider>,
+    /// AIR v2：换装分组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub garment_groups: Vec<AirGarmentGroup>,
+    /// AIR v2：生成器 / 口径 / 溯源。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<AirMeta>,
     #[serde(default)]
     pub stats: AirStats,
     /// 导入期发现但不足以失败的问题（缺 UV、权重超 4、贴图丢失……）。
@@ -551,6 +579,14 @@ impl AirDoc {
             textures: Vec::new(),
             skins: Vec::new(),
             animations: Vec::new(),
+            morph_sets: Vec::new(),
+            expressions: Vec::new(),
+            expression_presets: Vec::new(),
+            morph_animations: Vec::new(),
+            soft_chains: Vec::new(),
+            colliders: Vec::new(),
+            garment_groups: Vec::new(),
+            meta: None,
             stats: AirStats::default(),
             issues: Vec::new(),
             errors: Vec::new(),
@@ -1306,4 +1342,65 @@ mod tests {
         assert_eq!(parsed.interpolation, INTERPOLATION_LINEAR);
         assert!(!parsed.is_step());
     }
+
+    #[test]
+    fn air_v2_morph_and_expression_survive_json_roundtrip() {
+        let mut doc = AirDoc::new("glb", "face.glb");
+        doc.morph_sets.push(AirMorphSet {
+            mesh: 0,
+            targets: vec![AirMorphTarget {
+                name: "eyeBlinkLeft".to_string(),
+                positions: vec![[0.0, 0.0, 0.001], [0.0, 0.0, 0.002]],
+                ..Default::default()
+            }],
+            default_weights: vec![0.0],
+        });
+        doc.expressions.push(AirExpression {
+            name: "eyeBlinkLeft".to_string(),
+            kind: "arkit".to_string(),
+            exclusive_group: Some("eyeBlink".to_string()),
+            targets: vec![AirExpressionTarget {
+                mesh: 0,
+                target: 0,
+                weight: 1.0,
+            }],
+            default_weight: 0.0,
+            min: 0.0,
+            max: 1.0,
+        });
+        doc.finalize();
+
+        let text = serde_json::to_string(&doc).expect("serialize");
+        assert!(text.contains("morph_sets"), "{text}");
+        assert!(text.contains("expressions"), "{text}");
+        let back: AirDoc = serde_json::from_str(&text).expect("deserialize");
+        assert_eq!(back.morph_sets.len(), 1);
+        assert_eq!(back.morph_sets[0].targets[0].name, "eyeBlinkLeft");
+        assert_eq!(back.expressions[0].exclusive_group.as_deref(), Some("eyeBlink"));
+    }
+
+    #[test]
+    fn v1_json_without_v2_fields_still_parses() {
+        let mut doc = AirDoc::new("glb", "old.glb");
+        let mut value = serde_json::to_value(&doc).expect("serialize");
+        for key in [
+            "morph_sets",
+            "expressions",
+            "expression_presets",
+            "morph_animations",
+            "soft_chains",
+            "colliders",
+            "garment_groups",
+            "meta",
+        ] {
+            if let Some(obj) = value.as_object_mut() {
+                obj.remove(key);
+            }
+        }
+        let back: AirDoc = serde_json::from_value(value).expect("v1 json must parse");
+        assert!(back.morph_sets.is_empty());
+        assert!(back.meta.is_none());
+        doc.finalize();
+    }
+
 }
