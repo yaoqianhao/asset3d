@@ -540,6 +540,15 @@ pub fn import(
     // 换装分组与表情命名表（.blend sidecar 走同一份类型，不重复实现）。
     extract_air_v2_extras(doc, &g);
 
+    // AIR v2：同名 `<stem>.asset3d.json` 侧车优先覆盖 GLB 的粗略投影；
+    // 侧车是宿主/CLI 提供的可选文件，读不到就保留 GLB 提取结果。
+    if let Some(sidecar) = sidecar_path(hint).and_then(|path| fetch(&path)) {
+        match serde_json::from_slice::<Value>(&sidecar) {
+            Ok(value) => merge_air_sidecar(doc, &value),
+            Err(err) => doc.note(format!("AIR sidecar 解析失败，已忽略：{err}")),
+        }
+    }
+
     // accessor 层的降级（sparse 跳过等）在底层攒着，这里统一并入 issues：
     // 下层的 `&Gltf` 没有 doc 的可变借用，集中上报才不会漏。
     let notes = g.notes.borrow();
@@ -1363,6 +1372,82 @@ fn air_interpolation(raw: &str) -> &'static str {
 
 
 /// AIR v2：GLB 里的软链 / 碰撞 / 换装分组 / 表情命名表。
+
+/// `<stem>.asset3d.json`：与 GLB 同目录、同文件名。
+fn sidecar_path(hint: &str) -> Option<String> {
+    // 只用文件名：宿主/CLI 的 fetch 以资产所在目录为基准解析相对路径，
+    // 传完整 hint（可能是工作区相对路径或绝对路径）会把目录拼两遍。
+    let name = std::path::Path::new(hint).file_name()?.to_str()?;
+    std::path::Path::new(name)
+        .with_extension("asset3d.json")
+        .to_str()
+        .map(str::to_string)
+}
+
+/// 侧车覆盖 GLB 的粗略分组/表情元数据；几何与 morph target 仍以 GLB 为准。
+fn merge_air_sidecar(doc: &mut AirDoc, value: &Value) {
+    if let Some(groups) = value.get("garment_groups").and_then(Value::as_array) {
+        let mut parsed = Vec::with_capacity(groups.len());
+        for group in groups {
+            match serde_json::from_value::<AirGarmentGroup>(group.clone()) {
+                Ok(group) => parsed.push(group),
+                Err(err) => doc.note(format!("AIR sidecar 换装组解析失败：{err}")),
+            }
+        }
+        if !parsed.is_empty() {
+            doc.garment_groups = parsed;
+        }
+    }
+    if let Some(expressions) = value.get("expressions").and_then(Value::as_array) {
+        for expression in expressions {
+            let Ok(sidecar) = serde_json::from_value::<AirExpression>(expression.clone()) else {
+                continue;
+            };
+            if let Some(existing) = doc
+                .expressions
+                .iter_mut()
+                .find(|existing| existing.name == sidecar.name)
+            {
+                existing.kind = sidecar.kind;
+                existing.exclusive_group = sidecar.exclusive_group;
+                existing.default_weight = sidecar.default_weight;
+                existing.min = sidecar.min;
+                existing.max = sidecar.max;
+            } else {
+                doc.expressions.push(sidecar);
+            }
+        }
+    }
+    if let Some(chains) = value.get("soft_chains").and_then(Value::as_array) {
+        let parsed: Vec<AirSoftChain> = chains
+            .iter()
+            .filter_map(|chain| serde_json::from_value(chain.clone()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            doc.soft_chains = parsed;
+        }
+    }
+    if let Some(colliders) = value.get("colliders").and_then(Value::as_array) {
+        let parsed: Vec<AirCollider> = colliders
+            .iter()
+            .filter_map(|collider| serde_json::from_value(collider.clone()).ok())
+            .collect();
+        if !parsed.is_empty() {
+            doc.colliders = parsed;
+        }
+    }
+    if let Some(meta) = value.get("meta").and_then(|meta| {
+        serde_json::from_value::<AirMeta>(meta.clone()).ok()
+    }) {
+        doc.meta = Some(meta);
+    }
+    if let Some(units) = value.get("units") {
+        if let Some(meters) = units.get("meters_per_unit").and_then(Value::as_f64) {
+            doc.units.meters_per_unit = meters as f32;
+        }
+    }
+}
+
 fn extract_air_v2_extras(doc: &mut AirDoc, g: &Gltf<'_>) {
     extract_soft_physics(doc, g);
     extract_garment_groups(doc, g);
@@ -2358,6 +2443,74 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(preset, vec!["ARKit52", "shape_keys", "body"]);
+    }
+
+
+    #[test]
+    fn air_sidecar_overrides_gltf_extras() {
+        let bytes = glb_with_one_morph();
+        let sidecar = serde_json::json!({
+            "schema": "neohuman.air-sidecar/1",
+            "garment_groups": [{
+                "name": "Wardrobe|Test",
+                "category": "wardrobe",
+                "default_worn": true,
+                "materials": [0]
+            }],
+            "expressions": [{
+                "name": "eyeBlinkLeft",
+                "kind": "arkit",
+                "default_weight": 0.0,
+                "min": -1.0,
+                "max": 2.0
+            }],
+            "soft_chains": [{
+                "wearable": "hair",
+                "group": 0,
+                "segments": 1,
+                "bones": [0],
+                "stiffness": 0.5,
+                "damping": 0.5,
+                "gravity": 1.0,
+                "collider_groups": [0]
+            }],
+            "colliders": [{
+                "bone": 0,
+                "shape": "sphere",
+                "radius": 0.2,
+                "tail": [0.0, 0.0, 0.0],
+                "group": "head"
+            }],
+            "meta": {
+                "generator": "neohuman",
+                "notes": ["sidecar"]
+            }
+        });
+        let sidecar_bytes = serde_json::to_vec(&sidecar).expect("sidecar");
+        let mut fetch = |path: &str| {
+            if path.ends_with("morph.asset3d.json") {
+                Some(sidecar_bytes.clone())
+            } else {
+                None
+            }
+        };
+        let mut doc = AirDoc::new("glb", "morph.glb");
+        import(&mut doc, &bytes, "morph.glb", false, false, &mut fetch).expect("import");
+        assert_eq!(doc.garment_groups.len(), 1);
+        assert_eq!(doc.garment_groups[0].name, "Wardrobe|Test");
+        assert!(doc.garment_groups[0].default_worn);
+        assert_eq!(doc.soft_chains.len(), 1);
+        assert_eq!(doc.soft_chains[0].wearable, "hair");
+        assert_eq!(doc.colliders.len(), 1);
+        assert_eq!(doc.colliders[0].shape, "sphere");
+        assert_eq!(doc.meta.as_ref().map(|m| m.generator.as_str()), Some("neohuman"));
+        let expr = doc
+            .expressions
+            .iter()
+            .find(|e| e.name == "eyeBlinkLeft")
+            .expect("expression");
+        assert_eq!(expr.min, -1.0);
+        assert_eq!(expr.max, 2.0);
     }
 
 }
