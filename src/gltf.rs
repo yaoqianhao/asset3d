@@ -536,6 +536,10 @@ pub fn import(
         extract_animations(doc, &g, &buffers);
     }
 
+    // AIR v2：从 GLB 的 VRMC_springBone / 材质前缀 / morph 名生成软链、碰撞、
+    // 换装分组与表情命名表（.blend sidecar 走同一份类型，不重复实现）。
+    extract_air_v2_extras(doc, &g);
+
     // accessor 层的降级（sparse 跳过等）在底层攒着，这里统一并入 issues：
     // 下层的 `&Gltf` 没有 doc 的可变借用，集中上报才不会漏。
     let notes = g.notes.borrow();
@@ -1357,6 +1361,249 @@ fn air_interpolation(raw: &str) -> &'static str {
     }
 }
 
+
+/// AIR v2：GLB 里的软链 / 碰撞 / 换装分组 / 表情命名表。
+fn extract_air_v2_extras(doc: &mut AirDoc, g: &Gltf<'_>) {
+    extract_soft_physics(doc, g);
+    extract_garment_groups(doc, g);
+    extract_expression_presets(doc);
+    if doc.meta.is_none() {
+        doc.meta = Some(AirMeta {
+            generator: "asset3d".to_string(),
+            source_hash: None,
+            morph_calibration: None,
+            notes: vec![format!("source: {}", doc.source.path)],
+        });
+    }
+}
+
+fn extract_soft_physics(doc: &mut AirDoc, g: &Gltf<'_>) {
+    let Some(sb) = g
+        .json
+        .get("extensions")
+        .and_then(|e| e.get("VRMC_springBone"))
+    else {
+        return;
+    };
+    let collider_groups = sb
+        .get("colliderGroups")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let group_name = |index: usize| -> String {
+        collider_groups
+            .get(index)
+            .and_then(|group| group.get("name"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("group{index}"))
+    };
+    let collider_owner: Vec<String> = collider_groups
+        .iter()
+        .enumerate()
+        .flat_map(|(gi, group)| {
+            group
+                .get("colliders")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Value::as_u64)
+                        .map(move |ci| (ci as usize, group_name(gi)))
+                })
+                .into_iter()
+                .flatten()
+        })
+        .fold(Vec::new(), |mut acc, (ci, name)| {
+            if ci >= acc.len() {
+                acc.resize(ci + 1, String::new());
+            }
+            acc[ci] = name;
+            acc
+        });
+
+    if let Some(colliders) = sb.get("colliders").and_then(Value::as_array) {
+        for (index, collider) in colliders.iter().enumerate() {
+            let Some(node) = collider.get("node").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(shape) = collider.get("shape").and_then(Value::as_object) else {
+                continue;
+            };
+            let Some((shape_name, params)) = shape.iter().next() else {
+                continue;
+            };
+            let radius = params
+                .get("radius")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0) as f32;
+            let tail = params
+                .get("tail")
+                .and_then(Value::as_array)
+                .map(|values| {
+                    let mut out = [0.0f32; 3];
+                    for (i, value) in values.iter().take(3).enumerate() {
+                        out[i] = value.as_f64().unwrap_or(0.0) as f32;
+                    }
+                    out
+                })
+                .unwrap_or([0.0; 3]);
+            doc.colliders.push(AirCollider {
+                bone: node as u32,
+                shape: shape_name.clone(),
+                radius,
+                tail,
+                group: collider_owner
+                    .get(index)
+                    .cloned()
+                    .unwrap_or_else(|| format!("group{index}")),
+            });
+        }
+    }
+
+    if let Some(springs) = sb.get("springs").and_then(Value::as_array) {
+        for (index, spring) in springs.iter().enumerate() {
+            let bones: Vec<u32> = spring
+                .get("joints")
+                .and_then(Value::as_array)
+                .map(|joints| {
+                    joints
+                        .iter()
+                        .filter_map(Value::as_u64)
+                        .map(|node| node as u32)
+                        .collect()
+                })
+                .unwrap_or_default();
+            if bones.is_empty() {
+                continue;
+            }
+            let meta = bones.first().and_then(|bone| {
+                g.json
+                    .get("nodes")
+                    .and_then(|nodes| nodes.get(*bone as usize))
+                    .and_then(|node| node.get("extras"))
+                    .and_then(|extras| extras.get("nh_soft_chain"))
+            });
+            let meta_f32 = |key: &str, fallback: f32| {
+                meta.and_then(|m| m.get(key))
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or(fallback)
+            };
+            let wearable = meta
+                .and_then(|m| m.get("wearable"))
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or_else(|| {
+                    spring
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| format!("spring{index}"));
+            let group = meta
+                .and_then(|m| m.get("group"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0) as u32;
+            let collider_groups = spring
+                .get("colliderGroups")
+                .and_then(Value::as_array)
+                .map(|list| list.iter().filter_map(Value::as_u64).map(|v| v as u32).collect())
+                .unwrap_or_default();
+            doc.soft_chains.push(AirSoftChain {
+                wearable,
+                group,
+                segments: bones.len() as u32,
+                bones,
+                stiffness: meta_f32(
+                    "stiffness",
+                    spring
+                        .get("stiffness")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as f32,
+                ),
+                damping: meta_f32(
+                    "damping",
+                    spring
+                        .get("dragForce")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as f32,
+                ),
+                gravity: meta_f32(
+                    "gravity",
+                    spring
+                        .get("gravityPower")
+                        .and_then(Value::as_f64)
+                        .unwrap_or(0.0) as f32,
+                ),
+                collider_groups,
+            });
+        }
+    }
+}
+
+fn extract_garment_groups(doc: &mut AirDoc, g: &Gltf<'_>) {
+    let mut by_name: HashMap<String, AirGarmentGroup> = HashMap::new();
+    for (index, material) in g.array("materials").iter().enumerate() {
+        let Some(name) = material.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let (group_name, category) = if let Some(rest) = name.strip_prefix("Wardrobe|") {
+            let set = rest.split('|').next().unwrap_or(rest);
+            (format!("Wardrobe|{set}"), "wardrobe".to_string())
+        } else if let Some(rest) = name.strip_prefix("Hair|") {
+            let variant = rest.split('|').next().unwrap_or(rest);
+            (format!("Hair|{variant}"), "hair".to_string())
+        } else if let Some(rest) = name.strip_prefix("Face|") {
+            let mut parts = rest.splitn(2, '|');
+            let kind = parts.next().unwrap_or(rest);
+            let variant = parts.next().unwrap_or("");
+            (format!("Face|{kind}|{variant}"), "face".to_string())
+        } else {
+            continue;
+        };
+        let entry = by_name
+            .entry(group_name.clone())
+            .or_insert_with(|| AirGarmentGroup {
+                name: group_name.clone(),
+                materials: Vec::new(),
+                default_worn: name.contains("Default")
+                    || group_name.starts_with("Face|") && group_name.ends_with("|Tifa"),
+                category: category.clone(),
+            });
+        entry.materials.push(index as u32);
+    }
+    let mut groups: Vec<AirGarmentGroup> = by_name.into_values().collect();
+    groups.sort_by(|a, b| a.name.cmp(&b.name));
+    doc.garment_groups = groups;
+}
+
+fn extract_expression_presets(doc: &mut AirDoc) {
+    let mut arkit = Vec::new();
+    let mut shape = Vec::new();
+    let mut body = Vec::new();
+    for expression in &doc.expressions {
+        match expression.kind.as_str() {
+            "shape" => shape.push(expression.name.clone()),
+            "body" => body.push(expression.name.clone()),
+            _ => arkit.push(expression.name.clone()),
+        }
+    }
+    doc.expression_presets.clear();
+    for (name, kind, names) in [
+        ("ARKit52", "arkit", arkit),
+        ("shape_keys", "shape", shape),
+        ("body", "body", body),
+    ] {
+        if !names.is_empty() {
+            doc.expression_presets.push(AirExpressionPreset {
+                name: name.to_string(),
+                kind: kind.to_string(),
+                names,
+            });
+        }
+    }
+}
+
 fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
     for (anim_index, animation) in g.array("animations").iter().enumerate() {
         let name = animation
@@ -2012,6 +2259,105 @@ mod tests {
         assert_eq!(clip.tracks[0].target, 0);
         assert_eq!(clip.tracks[0].times, vec![0.0, 1.0]);
         assert_eq!(clip.tracks[0].weights, vec![0.0, 1.0]);
+    }
+
+
+    #[test]
+    fn air_v2_extras_are_extracted_from_gltf() {
+        let value = serde_json::json!({
+            "materials": [
+                { "name": "Wardrobe|Casual A|Top|base" },
+                { "name": "Wardrobe|Casual A|Bottom|trim" },
+                { "name": "Hair|Lara ROTTR" },
+                { "name": "Face|brow|Tifa" },
+                { "name": "Face|brow|Lara" },
+                { "name": "flat_Tifa Body" }
+            ],
+            "nodes": [
+                { "name": "head" },
+                { "name": "hair_00", "extras": { "nh_soft_chain": {
+                    "wearable": "hair_long", "group": 0, "segment": 0, "segments": 2,
+                    "stiffness": 0.55, "damping": 0.45, "gravity": 1.0
+                } } },
+                { "name": "hair_01", "extras": { "nh_soft_chain": {
+                    "wearable": "hair_long", "group": 0, "segment": 1, "segments": 2,
+                    "stiffness": 0.55, "damping": 0.45, "gravity": 1.0
+                } } }
+            ],
+            "extensions": { "VRMC_springBone": {
+                "colliders": [{ "node": 1, "shape": { "capsule": {
+                    "radius": 0.1, "tail": [0.0, 0.2, 0.0]
+                } } }],
+                "colliderGroups": [{ "name": "head", "colliders": [0] }],
+                "springs": [{
+                    "name": "hair",
+                    "joints": [1, 2],
+                    "colliderGroups": [0],
+                    "stiffness": 2.0,
+                    "dragForce": 0.4,
+                    "gravityPower": 1.0
+                }]
+            } }
+        });
+        let g = Gltf {
+            json: &value,
+            notes: std::cell::RefCell::new(Vec::new()),
+        };
+        let mut doc = AirDoc::new("glb", "extras.glb");
+        doc.expressions.push(AirExpression {
+            name: "eyeBlinkLeft".to_string(),
+            kind: "arkit".to_string(),
+            ..Default::default()
+        });
+        doc.expressions.push(AirExpression {
+            name: "shape_nose".to_string(),
+            kind: "shape".to_string(),
+            ..Default::default()
+        });
+        doc.expressions.push(AirExpression {
+            name: "body_muscle".to_string(),
+            kind: "body".to_string(),
+            ..Default::default()
+        });
+        extract_air_v2_extras(&mut doc, &g);
+
+        assert_eq!(doc.soft_chains.len(), 1, "{:?}", doc.soft_chains);
+        let chain = &doc.soft_chains[0];
+        assert_eq!(chain.wearable, "hair_long");
+        assert_eq!(chain.segments, 2);
+        assert_eq!(chain.bones, vec![1, 2]);
+        assert_eq!(chain.collider_groups, vec![0]);
+        assert!((chain.stiffness - 0.55).abs() < 1e-6);
+
+        assert_eq!(doc.colliders.len(), 1);
+        assert_eq!(doc.colliders[0].bone, 1);
+        assert_eq!(doc.colliders[0].shape, "capsule");
+        assert_eq!(doc.colliders[0].group, "head");
+
+        let names: Vec<&str> = doc.garment_groups.iter().map(|g| g.name.as_str()).collect();
+        assert!(names.contains(&"Wardrobe|Casual A"), "{names:?}");
+        assert!(names.contains(&"Hair|Lara ROTTR"), "{names:?}");
+        assert!(names.contains(&"Face|brow|Tifa"), "{names:?}");
+        assert!(names.contains(&"Face|brow|Lara"), "{names:?}");
+        let tifa = doc
+            .garment_groups
+            .iter()
+            .find(|g| g.name == "Face|brow|Tifa")
+            .expect("face tifa");
+        assert!(tifa.default_worn);
+        let lara = doc
+            .garment_groups
+            .iter()
+            .find(|g| g.name == "Face|brow|Lara")
+            .expect("face lara");
+        assert!(!lara.default_worn);
+
+        let preset: Vec<&str> = doc
+            .expression_presets
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        assert_eq!(preset, vec!["ARKit52", "shape_keys", "body"]);
     }
 
 }
