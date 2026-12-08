@@ -79,6 +79,10 @@ pub fn merge_into(base: &mut AirDoc, source: &AirDoc, label: &str) -> Result<Mer
         ));
     }
 
+    // 两边的绑定世界矩阵：位移增量要从源父空间搬到目标父空间（含根节点的轴向/单位缩放）。
+    let source_world = rest_world(&source.nodes);
+    let base_world = rest_world(&base.nodes);
+
     let mut report = MergeReport::default();
     let mut taken: Vec<String> = base
         .animations
@@ -101,7 +105,11 @@ pub fn merge_into(base: &mut AirDoc, source: &AirDoc, label: &str) -> Result<Mer
                         source.nodes.get(track.node as usize),
                         base.nodes.get(node as usize),
                     ) {
-                        retarget_track(&mut moved, source_node, base_node);
+                        // 源父空间 → 目标父空间的换算矩阵（含缩放与根轴向）。
+                        let src_parent = parent_world(source_node, &source_world);
+                        let dst_parent = parent_world(base_node, &base_world);
+                        let to_target = dst_parent.inverse() * src_parent;
+                        retarget_track(&mut moved, source_node, base_node, to_target);
                     }
                     tracks.push(moved);
                 }
@@ -212,7 +220,12 @@ fn clip_display_name(name: &str, label: &str, source_clip_count: usize) -> Strin
 /// - 缩放：按 `base_scale / src_scale` 的比例缩放。
 ///
 /// 两边绑定姿态相同时，上面三式分别退化为 `q`、`t`、`s`，与直接拷贝一致。
-fn retarget_track(track: &mut crate::air::AirTrack, src: &crate::air::AirNode, base: &crate::air::AirNode) {
+fn retarget_track(
+    track: &mut crate::air::AirTrack,
+    src: &crate::air::AirNode,
+    base: &crate::air::AirNode,
+    to_target: glam::Mat4,
+) {
     match track.property.as_str() {
         "rotation" => {
             let src_rest = normalize_quat(src.rotation);
@@ -226,23 +239,18 @@ fn retarget_track(track: &mut crate::air::AirTrack, src: &crate::air::AirNode, b
             }
         }
         "translation" => {
-            // 以**动画首帧**为锚，而不是源绑定位置：不少 FBX 的绑定位置带着场景偏移
-            // （实测 pelvis rest z=96.75，而动画值是 0.866），用 rest 做基准会把 96 m
-            // 的偏移搬进底模。锚定首帧后：首帧 = 底模 rest，之后只保留相对运动。
+            // 首帧锚定到目标 rest，之后把**位移增量**从源父空间换到目标父空间：
+            // 源 FBX 的根节点带 -90°X 与 0.01 缩放，直接的厘米局部值必须经过它。
             let anchor = track
                 .values
                 .first()
-                .map(|value| [value[0], value[1], value[2]])
-                .unwrap_or(src.position);
-            let offset = [
-                base.position[0] - anchor[0],
-                base.position[1] - anchor[1],
-                base.position[2] - anchor[2],
-            ];
+                .map(|value| glam::Vec3::new(value[0], value[1], value[2]))
+                .unwrap_or_else(|| glam::Vec3::from_array(src.position));
+            let base_rest = glam::Vec3::from_array(base.position);
             for value in &mut track.values {
-                value[0] += offset[0];
-                value[1] += offset[1];
-                value[2] += offset[2];
+                let delta = glam::Vec3::new(value[0], value[1], value[2]) - anchor;
+                let moved = base_rest + to_target.transform_vector3(delta);
+                *value = [moved.x, moved.y, moved.z, value[3]];
             }
         }
         "scale" => {
@@ -259,6 +267,49 @@ fn retarget_track(track: &mut crate::air::AirTrack, src: &crate::air::AirNode, b
         }
         _ => {}
     }
+}
+
+/// 每个节点的**绑定姿态世界矩阵**（父链 TRS 累乘）。
+fn rest_world(nodes: &[crate::air::AirNode]) -> Vec<glam::Mat4> {
+    fn solve(
+        index: usize,
+        nodes: &[crate::air::AirNode],
+        cache: &mut Vec<Option<glam::Mat4>>,
+    ) -> glam::Mat4 {
+        if let Some(matrix) = cache[index] {
+            return matrix;
+        }
+        let node = &nodes[index];
+        let local = glam::Mat4::from_scale_rotation_translation(
+            glam::Vec3::from_array(node.scale),
+            glam::Quat::from_xyzw(
+                node.rotation[0],
+                node.rotation[1],
+                node.rotation[2],
+                node.rotation[3],
+            )
+            .normalize(),
+            glam::Vec3::from_array(node.position),
+        );
+        let world = match node.parent {
+            Some(parent) if (parent as usize) < nodes.len() => {
+                solve(parent as usize, nodes, cache) * local
+            }
+            _ => local,
+        };
+        cache[index] = Some(world);
+        world
+    }
+    let mut cache = vec![None; nodes.len()];
+    (0..nodes.len())
+        .map(|index| solve(index, nodes, &mut cache))
+        .collect()
+}
+
+fn parent_world(node: &crate::air::AirNode, worlds: &[glam::Mat4]) -> glam::Mat4 {
+    node.parent
+        .and_then(|parent| worlds.get(parent as usize).copied())
+        .unwrap_or(glam::Mat4::IDENTITY)
 }
 
 fn safe_ratio(base: f32, src: f32) -> f32 {
@@ -440,6 +491,67 @@ mod tests {
         // 首帧锚到底模 rest(1.2)，第二帧保留 +0.2 的运动
         assert!((values[0][1] - 1.2).abs() < 1e-4, "{:?}", values[0]);
         assert!((values[1][1] - 1.4).abs() < 1e-4, "{:?}", values[1]);
+    }
+
+    #[test]
+    fn translation_is_converted_from_source_parent_space() {
+        // 源根节点是 UE 的 -90°X + 0.01（厘米）骨架；底模根是单位变换（米）。
+        let mut base = AirDoc::new("glb", "b.glb");
+        base.nodes = vec![
+            AirNode {
+                index: 0,
+                name: "root".to_string(),
+                path: "root".to_string(),
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+                ..Default::default()
+            },
+            AirNode {
+                index: 1,
+                name: "pelvis".to_string(),
+                path: "root/pelvis".to_string(),
+                parent: Some(0),
+                position: [0.0, 0.968, -0.011],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+                ..Default::default()
+            },
+        ];
+        base.meshes.push(AirMesh { name: "body".to_string(), ..Default::default() });
+
+        let mut source = AirDoc::new("fbx", "a.fbx");
+        source.nodes = vec![
+            AirNode {
+                index: 0,
+                name: "root".to_string(),
+                path: "root".to_string(),
+                rotation: [-0.7071068, 0.0, 0.0, 0.7071068],
+                scale: [0.01, 0.01, 0.01],
+                ..Default::default()
+            },
+            AirNode {
+                index: 1,
+                name: "pelvis".to_string(),
+                path: "root/pelvis".to_string(),
+                parent: Some(0),
+                position: [0.0, 1.056, 96.751],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+                scale: [1.0, 1.0, 1.0],
+                ..Default::default()
+            },
+        ];
+        let mut clip = clip("walk", 1);
+        clip.tracks[0].property = "translation".to_string();
+        // 源关键帧是厘米：首帧 86.6、末帧 95.0（差 8.4 cm = 0.084 m）
+        clip.tracks[0].values = vec![[0.0, 0.0, 86.6, 0.0], [0.0, 0.0, 95.0, 0.0]];
+        source.animations = vec![clip];
+
+        merge_into(&mut base, &source, "a.fbx").expect("应能合并");
+        let values = &base.animations[0].tracks[0].values;
+        // 首帧锚定到底模 rest
+        assert!((values[0][1] - 0.968).abs() < 1e-4, "{:?}", values[0]);
+        // 末帧 = rest + 0.084（-90°X 把 +Z 转成 +Y）
+        assert!((values[1][1] - 1.052).abs() < 1e-3, "{:?}", values[1]);
     }
 
     #[test]
