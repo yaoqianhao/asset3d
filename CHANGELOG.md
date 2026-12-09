@@ -17,6 +17,14 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：头发次级运动 + 碰撞烘焙
+
+- 新模块 `src/hair.rs`：识别头发骨链（名字含 `hair` / `ponytail` / `braid` 等），虚拟挂到头骨，逐帧跟随 + 惯性 + 重力，并用头/颈/胸/肩球体做碰撞推离；结果写成每条动作的 `translation` / `rotation` 轨道。
+- 入口：工具条 **头发** 按钮；CLI `asset3d --bake-hair <资产> [--out 文件]`（无 GUI 批量）。
+- `export_core::import_doc` 现在优先按 AIRB/JSON 内容嗅探读回 `.air.bin`，不再被扩展名挡住。
+- 单测 +4（头发骨识别、位移/旋转轨道生成、发梢不进入头球、无头发不改动）；插件 143 / 视口 168 全绿。
+- 成品：`female_base_tifa_master_shape.hair.air.bin`（170.5 MB，31 动作，2 条发链 / 5 个碰撞体 / 3118 关键帧）。
+
 ### 修复：直接导入 FBX 显示错误（动画空间重复换算）
 
 - FBX 关键帧保持**源文件原生空间**，单位/轴系由它自己的根节点承担（UE 导出的 FBX 根节点带 `-90°X` 与 `0.01` 缩放，pelvis 局部位移 86.6 cm）。之前导入时又乘了 `×0.01` 并旋转一次，等于换算两遍：直接打开 `TwinSword_Attack01.FBX` 会显示成一个塌缩的怪形状。

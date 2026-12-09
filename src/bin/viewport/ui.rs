@@ -52,12 +52,14 @@ pub enum ButtonId {
     Textures,
     /// 把其它动作文件并进当前骨骼网格体。
     MergeActions,
+    /// 烘焙头发次级运动与碰撞（当前文档的所有动作）。
+    Hair,
     ExportAir,
     ExportLoader,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 11] = [
+    pub const ALL: [ButtonId; 12] = [
         ButtonId::Import,
         ButtonId::Play,
         ButtonId::Loop,
@@ -67,6 +69,7 @@ impl ButtonId {
         ButtonId::Panel,
         ButtonId::Textures,
         ButtonId::MergeActions,
+        ButtonId::Hair,
         ButtonId::ExportAir,
         ButtonId::ExportLoader,
     ];
@@ -311,6 +314,7 @@ fn label_of(id: ButtonId, input: &LayoutInput) -> &'static str {
         }
         ButtonId::Textures => "贴图",
         ButtonId::MergeActions => "合并动作",
+        ButtonId::Hair => "头发",
         ButtonId::ExportAir => "导出 AIR",
         ButtonId::ExportLoader => "导出 .rs",
     }

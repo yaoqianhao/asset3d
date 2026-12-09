@@ -75,6 +75,9 @@ mod texmap;
 // 动作合并：与插件 `merge_animations` 工具共用同一份映射/改名逻辑。
 #[path = "../anim_merge.rs"]
 mod anim_merge;
+// 头发次级运动 + 碰撞烘焙：与插件工具共用同一份实现。
+#[path = "../hair.rs"]
+mod hair;
 // 按部件拆分/改名：与插件导出共用同一份实现。
 #[path = "../parts.rs"]
 mod parts;
@@ -1273,6 +1276,7 @@ impl ViewportApp {
             ui::ButtonId::ExportLoader => self.export_loader(),
             // 把另一个动作文件的动作并进当前骨骼网格体（可反复点，逐个并入）。
             ui::ButtonId::MergeActions => self.open_merge_menu(),
+            ui::ButtonId::Hair => self.bake_hair_current(),
         }
     }
 
@@ -2035,6 +2039,24 @@ impl ViewportApp {
     }
 
     /// 合并动作目录：递归收集 FBX / GLB / GLTF / VRM / AIR，逐个并入后只重建一次场景。
+    /// 给当前文档的所有动作烘焙头发次级运动与碰撞（GUI 按钮 / CLI 共用 `hair` 模块）。
+    fn bake_hair_current(&mut self) {
+        let Some(doc) = self.doc.as_mut() else {
+            self.set_status("先导入一个资产，再做头发物理", true);
+            return;
+        };
+        match hair::bake(doc, &hair::HairOptions::default()) {
+            Ok(report) if report.is_empty() => {
+                self.set_status("没有识别到头发骨（名称需含 hair / ponytail / braid）", true)
+            }
+            Ok(report) => {
+                self.rebuild_scene(false);
+                self.set_status(report.summary(), false);
+            }
+            Err(err) => self.set_status(format!("头发物理失败：{err}"), true),
+        }
+    }
+
     fn merge_actions_folder(&mut self) {
         if self.doc.is_none() {
             self.set_status("先导入一个骨骼网格体，再合并动作", true);

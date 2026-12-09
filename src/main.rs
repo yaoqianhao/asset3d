@@ -29,6 +29,7 @@ mod parts;
 mod export_core;
 mod fbx;
 mod gltf;
+mod hair;
 mod pipe;
 mod rpc;
 mod texmap;
@@ -85,6 +86,9 @@ enum Mode {
     /// `--air-json <source> [--out <file>]`：把资产导入成 AIR v2 JSON
     /// （验证流水线用，不进入宿主会话）。
     AirJson { source: String, out: Option<String> },
+    /// `--bake-hair <source> [--out <file>]`：给资产里的动作烘焙头发次级运动与碰撞，
+    /// 输出 `.air.bin`（无 GUI，批量处理用）。
+    BakeHair { source: String, out: Option<String> },
 }
 
 /// 参数互斥 / 缺值：退出码 2（与 `getopt` 系工具的约定一致，脚本里判得出来）。
@@ -118,6 +122,9 @@ fn main() {
         Mode::AirJson { source, out } => {
             std::process::exit(run_air_json(&source, out.as_deref()));
         }
+        Mode::BakeHair { source, out } => {
+            std::process::exit(run_bake_hair(&source, out.as_deref()));
+        }
         Mode::Session => {
             let host = Arc::new(Host::new());
             let wire = host.wire();
@@ -137,6 +144,7 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
     let mut standalone: Option<String> = None;
     let mut asset: Option<String> = None;
     let mut air_json: Option<String> = None;
+    let mut bake_hair: Option<String> = None;
     let mut out: Option<String> = None;
     let mut pipe = false;
     let mut index = 0;
@@ -164,6 +172,15 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
                     .cloned()
                     .ok_or_else(|| "--standalone 需要一个工作区目录参数".to_string())?;
                 standalone = Some(value);
+                index += 2;
+            }
+            "--bake-hair" => {
+                let value = argv
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .cloned()
+                    .ok_or_else(|| "--bake-hair 需要一个资产路径".to_string())?;
+                bake_hair = Some(value);
                 index += 2;
             }
             "--air-json" => {
@@ -203,6 +220,15 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
         }
     }
 
+    if let Some(source) = bake_hair {
+        if manifest || standalone.is_some() || pipe || air_json.is_some() {
+            return Err(
+                "--bake-hair 不能与 --manifest / --standalone / --pipe / --air-json 同时使用"
+                    .to_string(),
+            );
+        }
+        return Ok(Mode::BakeHair { source, out });
+    }
     if let Some(source) = air_json {
         if manifest || standalone.is_some() || pipe {
             return Err("--air-json 不能与 --manifest / --standalone / --pipe 同时使用".to_string());
@@ -233,6 +259,42 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
                 return Err("--path 只在 --standalone 下有意义".to_string());
             }
             Ok(Mode::Session)
+        }
+    }
+}
+
+/// `--bake-hair`：导入 → 头发物理烘焙 → 写 `.air.bin`（无 GUI，批量处理用）。
+fn run_bake_hair(source: &str, out: Option<&str>) -> i32 {
+    let path = std::path::Path::new(source);
+    let mut doc = match crate::export_core::import_doc(path) {
+        Ok(doc) => doc,
+        Err(err) => {
+            eprintln!("asset3d: 导入 `{source}` 失败：{err}");
+            return 1;
+        }
+    };
+    let report = match crate::hair::bake(&mut doc, &crate::hair::HairOptions::default()) {
+        Ok(report) => report,
+        Err(err) => {
+            eprintln!("asset3d: 头发物理烘焙失败：{err}");
+            return 1;
+        }
+    };
+    let target = out.map(std::path::PathBuf::from).unwrap_or_else(|| {
+        let stem = path
+            .file_stem()
+            .and_then(|value| value.to_str())
+            .unwrap_or("asset");
+        path.with_file_name(format!("{stem}.hair.air.bin"))
+    });
+    match crate::export_core::export_doc(&doc, "bin", Some(&target), None) {
+        Ok(exported) => {
+            println!("{} -> {}", report.summary(), exported.summary());
+            0
+        }
+        Err(err) => {
+            eprintln!("asset3d: 写出失败：{err}");
+            1
         }
     }
 }

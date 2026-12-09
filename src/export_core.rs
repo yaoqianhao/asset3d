@@ -46,6 +46,11 @@ pub fn import_doc(source: &Path) -> Result<AirDoc, String> {
     }
     // 路径统一成正斜杠：`sniff_container` 与 glTF 的相对引用都按它切目录。
     let hint = source.to_string_lossy().replace('\\', "/");
+    // 已经是 AIR（AIRB 二进制或 `format:"air"` JSON）就直接读回：扩展名可能是任意
+    // `.air.bin`，不能只靠容器嗅探。分块拆分/收尾在导出时已经做过，这里不重复。
+    if let Some(result) = try_load_air(&bytes, &hint) {
+        return result;
+    }
     let container = util::sniff_container(&hint, &bytes)?;
     let mut doc = AirDoc::new(container.as_str(), &hint);
     match container {
