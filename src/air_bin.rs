@@ -434,6 +434,7 @@ mod tests {
                 ],
                 ..Default::default()
             }],
+            notifies: Vec::new(),
         });
         doc.finalize();
 

@@ -301,6 +301,24 @@ pub struct AirAnimation {
     pub name: String,
     pub duration: f32,
     pub tracks: Vec<AirTrack>,
+    /// 离散事件；旧文件没有这个字段时为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notifies: Vec<AirNotify>,
+}
+
+/// 动画时间轴上的离散事件（`docs/05-notify-and-events.md` §5）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AirNotify {
+    pub time: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_time: Option<f32>,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub payload: serde_json::Value,
+    #[serde(default)]
+    pub once_per_loop: bool,
 }
 
 /// `KHR_animation_pointer` 的一条轨道。
@@ -1457,6 +1475,7 @@ mod tests {
             name: "walk".to_string(),
             duration: 0.0,
             tracks: vec![ramp_track()],
+            notifies: Vec::new(),
         };
         assert!((clip.effective_duration() - 2.0).abs() < 1e-6);
         // duration 写得比轨道短时按末端兜底；写得长则以 duration 为准。
@@ -1478,6 +1497,7 @@ mod tests {
             name: "walk".to_string(),
             duration: 2.0,
             tracks: vec![ramp_track()],
+            notifies: Vec::new(),
         };
         assert!((clip.wrap_time(2.5) - 0.5).abs() < 1e-6);
         assert!((clip.wrap_time(-0.5) - 1.5).abs() < 1e-6);
@@ -1509,6 +1529,7 @@ mod tests {
                     vec![[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 3.0]],
                 ),
             ],
+            notifies: Vec::new(),
         };
         let mut nodes = vec![AirNode::default()];
         assert_eq!(clip.apply_at(0.5, &mut nodes), 3);
@@ -1541,6 +1562,7 @@ mod tests {
                     vec![[0.0; 4], [1.0; 4], [2.0; 4]],
                 ),
             ],
+            notifies: Vec::new(),
         });
         doc.animations[0].tracks[0].node = 7;
         doc.validate();

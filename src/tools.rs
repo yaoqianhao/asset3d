@@ -1316,6 +1316,7 @@ mod tests {
                 values: vec![[0.0, 0.0, 0.0, 1.0]; 4],
                 ..Default::default()
             }],
+            notifies: Vec::new(),
         });
         let anim_delta = estimate_binary_bytes(&animated) - baseline;
         assert_eq!(

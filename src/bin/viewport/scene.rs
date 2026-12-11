@@ -2488,6 +2488,7 @@ mod tests {
                 values: vec![[0.0, 0.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]],
                 ..Default::default()
             }],
+            notifies: Vec::new(),
         });
         doc
     }

@@ -130,6 +130,7 @@ pub fn merge_into(base: &mut AirDoc, source: &AirDoc, label: &str) -> Result<Mer
             name,
             duration: clip.duration,
             tracks,
+            notifies: clip.notifies.clone(),
         });
         report.added_clips += 1;
     }
@@ -406,6 +407,7 @@ mod tests {
                 values: vec![[0.0, 0.0, 0.0, 1.0]; 2],
                 ..Default::default()
             }],
+            notifies: Vec::new(),
         }
     }
 

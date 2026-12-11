@@ -1805,6 +1805,7 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
             name,
             duration: 0.0,
             tracks: Vec::new(),
+            notifies: Vec::new(),
         };
         let mut morph_clip = AirMorphAnimation {
             name: clip.name.clone(),

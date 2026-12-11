@@ -638,6 +638,7 @@ mod tests {
             name: "walk".to_string(),
             duration: 1.0,
             tracks: Vec::new(),
+            notifies: Vec::new(),
         });
 
         let bytes = encode_bin(&doc).expect("编码 AIRB");
