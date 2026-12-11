@@ -127,7 +127,7 @@ pub fn catalog() -> Value {
         },
         {
             "name": "merge_animations",
-            "description": "把同一套骨架的多个动作文件（.fbx / .glb / .gltf / .vrm，或本工具导出的 .air.bin / .air.json）并按进一个骨骼网格体，导出一份包含全部动作包的 AIR。轨道按节点路径/名字映射到底模；重名动作自动改名（`walk (2)`），映射不到的轨道会跳过并在回包里计数。底模的几何、材质、贴图保持不变。",
+            "description": "把同一套骨架的多个动作文件（.fbx / .glb / .gltf / .vrm，或本工具导出的 .air.bin / .air.json）并按进一个骨骼网格体，导出一份包含全部动作包的 AIR。动作名使用动作包文件名（单动作源如 `TwinSword_Idle.FBX` → `TwinSword_Idle`，不用 `Unreal Take`）；多动作文件保留有意义的 clip 名，通用 take 名退回文件名，重名自动追加 ` (2)`。轨道按节点路径/名字映射到底模，映射不到的轨道会跳过并在回包里计数。底模的几何、材质、贴图保持不变。",
             "risk": "write",
             "parameters": {
                 "type": "object",
@@ -1083,6 +1083,9 @@ fn load(
     // 拆开之后每个部件才有独立的材质，可以单独配图。
     crate::parts::split_by_parts(&mut doc);
     doc.finalize();
+    // 插件侧导出也走这里：单动作动作包用文件名命名，不能把 `Unreal Take` 写进 AIR。
+    // 已经是 AIR 的输入在上面提前返回，保留原动作名。
+    crate::export_core::normalize_action_names(&mut doc, &rel);
     Ok((rel, doc))
 }
 

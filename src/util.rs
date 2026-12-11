@@ -57,6 +57,76 @@ pub fn safe_stem(path: &str) -> String {
     }
 }
 
+/// 动作包文件名（去目录、去扩展名）。`.air.bin` / `.air.json` 会额外去掉 `.air`，
+/// 这样 `TwinSword_Idle.FBX`、`TwinSword_Idle.air.bin` 都得到 `TwinSword_Idle`。
+pub fn action_pack_stem(label: &str) -> String {
+    let file = std::path::Path::new(label)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if file.is_empty() {
+        return String::new();
+    }
+    let mut stem = std::path::Path::new(file)
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .unwrap_or("")
+        .to_string();
+    if stem.to_ascii_lowercase().ends_with(".air") {
+        stem.truncate(stem.len() - 4);
+    }
+    stem.trim().to_string()
+}
+
+/// FBX / glTF 动作包里常见的通用 take 名；这些名字不能代表动作身份。
+pub fn is_generic_take(name: &str) -> bool {
+    let trimmed = name.trim();
+    trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("unreal take")
+        || trimmed.eq_ignore_ascii_case("take 001")
+        || trimmed.eq_ignore_ascii_case("scene")
+        || trimmed.eq_ignore_ascii_case("mixamo.com")
+}
+
+/// 动作显示名：
+///
+/// - 单动作动作包**始终**用文件名（合并、导出、预览同一口径）；
+/// - 多动作文件保留有意义的 clip 名；通用 take 名退回文件名；
+/// - 文件名为空时才退回 clip 名 / `clip`。
+pub fn action_display_name(clip_name: &str, label: &str, source_clip_count: usize) -> String {
+    let stem = action_pack_stem(label);
+    let trimmed = clip_name.trim();
+    if source_clip_count <= 1 && !stem.is_empty() {
+        return stem;
+    }
+    if is_generic_take(trimmed) {
+        if !stem.is_empty() {
+            return stem;
+        }
+        return "clip".to_string();
+    }
+    trimmed.to_string()
+}
+
+/// 同名动作追加 ` (2)`、` (3)`……直到不冲突。返回（最终名，是否改过）。
+pub fn unique_action_name(name: &str, taken: &[String]) -> (String, bool) {
+    let base = if name.trim().is_empty() {
+        "clip".to_string()
+    } else {
+        name.trim().to_string()
+    };
+    if !taken.iter().any(|existing| existing == &base) {
+        return (base, false);
+    }
+    for n in 2..10_000 {
+        let candidate = format!("{base} ({n})");
+        if !taken.iter().any(|existing| existing == &candidate) {
+            return (candidate, true);
+        }
+    }
+    (format!("{base} (dup)"), true)
+}
+
 /// 交换 `a/b` 与 `b/a` 两个过滤器比较器的便捷写法（用于浮点排序）。
 pub fn cmp_f32(a: &f32, b: &f32) -> std::cmp::Ordering {
     a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal)
@@ -734,6 +804,44 @@ mod tests {
         );
         // 普通 JSON 不能被当成 glTF：没有 asset / meshes / scenes 就不是。
         assert!(sniff_container("other.gltf", b"{\"foo\":\"bar\"}").is_err());
+    }
+
+    #[test]
+    fn action_pack_stems_strip_fbx_and_air_suffixes() {
+        assert_eq!(action_pack_stem("C:/actions/TwinSword_Idle.FBX"), "TwinSword_Idle");
+        assert_eq!(action_pack_stem(r"E:\actions\TwinSword_Idle.fbx"), "TwinSword_Idle");
+        assert_eq!(action_pack_stem("actions/Idle.air.bin"), "Idle");
+        assert_eq!(action_pack_stem("actions/Idle.air.json"), "Idle");
+        assert_eq!(action_pack_stem("actions/.hidden.fbx"), ".hidden");
+        assert_eq!(action_pack_stem(""), "");
+    }
+
+    #[test]
+    fn action_pack_names_prefer_file_stem_for_single_clip() {
+        assert_eq!(
+            action_display_name("Unreal Take", "TwinSword_Idle.FBX", 1),
+            "TwinSword_Idle"
+        );
+        // 单动作文件即使 clip 名有意义，动作包文件名才是动作身份。
+        assert_eq!(action_display_name("Run", "hero.glb", 1), "hero");
+        // 多动作文件保留有意义的 clip 名，只替换通用 take。
+        assert_eq!(action_display_name("Run", "hero.glb", 2), "Run");
+        assert_eq!(
+            action_display_name("Unreal Take", "hero.glb", 2),
+            "hero"
+        );
+        assert_eq!(action_display_name("", "", 1), "clip");
+    }
+
+    #[test]
+    fn duplicate_action_names_get_stable_suffixes() {
+        let mut taken = vec!["walk".to_string()];
+        let (name, renamed) = unique_action_name("walk", &taken);
+        assert!(renamed);
+        assert_eq!(name, "walk (2)");
+        taken.push(name);
+        assert_eq!(unique_action_name("walk", &taken).0, "walk (3)");
+        assert_eq!(unique_action_name("run", &taken).0, "run");
     }
 
     #[test]

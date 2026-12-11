@@ -6,8 +6,9 @@
 //!    很可能不一样（导出顺序、是否带辅助节点）。这里按「节点路径 → 节点名」两级
 //!    映射，把源文件的轨道翻译到底模的下标空间；映射不到就丢弃并在报告里计数，
 //!    绝不硬套到「下标相同的另一个节点」上——那会驱动错骨头，比不播还难查。
-//! 2. **命名**：两个文件都有 `walk` 时不能同名覆盖（消费端按数组下标与名字都能
-//!    索引），这里自动改成 `walk (2)`、`walk (3)`。
+//! 2. **命名**：单动作动作包始终用文件名当动作名（`TwinSword_Idle.FBX` →
+//!    `TwinSword_Idle`），不用 `Unreal Take` 这类通用 take；多动作文件保留有意义
+//!    的 clip 名。两个文件重名时自动追加 ` (2)`、` (3)`，绝不覆盖已有名字。
 //!
 //! 合并只动 `animations`：几何、材质、贴图、蒙皮都以底模为准。动作包的来源可以是
 //! FBX / GLB / VRM，也可以是本工具导出的 `.air.bin` / `.air.json`（读回后同样是
@@ -120,8 +121,10 @@ pub fn merge_into(base: &mut AirDoc, source: &AirDoc, label: &str) -> Result<Mer
             report.empty_clips += 1;
             continue;
         }
-        let (name, renamed) =
-            unique_name(&clip_display_name(&clip.name, label, source.animations.len()), &taken);
+        let (name, renamed) = crate::util::unique_action_name(
+            &crate::util::action_display_name(&clip.name, label, source.animations.len()),
+            &taken,
+        );
         if renamed {
             report.renamed_clips += 1;
         }
@@ -183,32 +186,6 @@ fn node_mapping(base: &AirDoc, source: &AirDoc) -> Vec<Option<u32>> {
             }
         })
         .collect()
-}
-
-/// 动作包里常见的通用 take 名。FBX（尤其 UE 导出的）里每个文件的 take 都叫
-/// `Unreal Take`，直接并进来会变成 `Unreal Take (2)`…`(31)`，用户根本分不清；
-/// 单动作的源文件改用文件名（`TwinSword_Idle`），这才是动作的身份。
-fn clip_display_name(name: &str, label: &str, source_clip_count: usize) -> String {
-    let trimmed = name.trim();
-    let generic = trimmed.is_empty()
-        || trimmed.eq_ignore_ascii_case("unreal take")
-        || trimmed.eq_ignore_ascii_case("take 001")
-        || trimmed.eq_ignore_ascii_case("scene")
-        || trimmed.eq_ignore_ascii_case("mixamo.com");
-    if generic && source_clip_count == 1 {
-        let stem = label
-            .rsplit_once('.')
-            .map(|(stem, _)| stem)
-            .unwrap_or(label);
-        if !stem.trim().is_empty() {
-            return stem.trim().to_string();
-        }
-    }
-    if trimmed.is_empty() {
-        "clip".to_string()
-    } else {
-        trimmed.to_string()
-    }
 }
 
 /// 把一条轨道从源骨架的局部空间换算到底模骨架的局部空间。
@@ -346,26 +323,6 @@ fn quat_conjugate(q: [f32; 4]) -> [f32; 4] {
     [-q[0], -q[1], -q[2], q[3]]
 }
 
-/// 动作包重名时追加 ` (2)`、` (3)`……直到不冲突。
-fn unique_name(name: &str, taken: &[String]) -> (String, bool) {
-    let base = if name.trim().is_empty() {
-        "clip".to_string()
-    } else {
-        name.to_string()
-    };
-    if !taken.iter().any(|existing| existing == &base) {
-        return (base, false);
-    }
-    for n in 2..10_000 {
-        let candidate = format!("{base} ({n})");
-        if !taken.iter().any(|existing| existing == &candidate) {
-            return (candidate, true);
-        }
-    }
-    // 一万条同名动作包：给个不可能冲突的兜底，绝不覆盖已有名字。
-    (format!("{base} (dup)"), true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,13 +401,35 @@ mod tests {
     }
 
     #[test]
-    fn meaningful_clip_names_are_kept() {
+    fn single_action_pack_uses_file_name_even_if_clip_named() {
         let mut base = base_doc();
         let mut source = AirDoc::new("glb", "hero.glb");
         source.nodes = base.nodes.clone();
         source.animations = vec![clip("Run", 1)];
         merge_into(&mut base, &source, "hero.glb").expect("应能合并");
+        assert_eq!(base.animations[0].name, "hero");
+    }
+
+    #[test]
+    fn multi_clip_file_keeps_meaningful_names() {
+        let mut base = base_doc();
+        let mut source = AirDoc::new("glb", "hero.glb");
+        source.nodes = base.nodes.clone();
+        source.animations = vec![clip("Run", 1), clip("Walk", 1)];
+        merge_into(&mut base, &source, "hero.glb").expect("应能合并");
         assert_eq!(base.animations[0].name, "Run");
+        assert_eq!(base.animations[1].name, "Walk");
+    }
+
+    #[test]
+    fn generic_names_in_multi_clip_file_use_file_name_with_suffix() {
+        let mut base = base_doc();
+        let mut source = AirDoc::new("fbx", "TwinSword.FBX");
+        source.nodes = base.nodes.clone();
+        source.animations = vec![clip("Unreal Take", 1), clip("Unreal Take", 1)];
+        merge_into(&mut base, &source, "TwinSword.FBX").expect("应能合并");
+        assert_eq!(base.animations[0].name, "TwinSword");
+        assert_eq!(base.animations[1].name, "TwinSword (2)");
     }
 
     #[test]

@@ -83,7 +83,37 @@ pub fn import_doc(source: &Path) -> Result<AirDoc, String> {
     // 分块资产按部件拆成独立网格 + 独立材质：与插件工具、视口保持同一口径。
     parts::split_by_parts(&mut doc);
     doc.finalize();
+    // 单动作动作包用文件名当动作名；FBX 的 `Unreal Take` 不能带到导出 AIR 里。
+    normalize_action_names(&mut doc, &hint);
     Ok(doc)
+}
+
+/// 把「动作包文件名」写回动画名：
+///
+/// - 单动作源（绝大多数 FBX 动作包）始终用文件名，如 `TwinSword_Idle.FBX`；
+/// - 多动作源保留有意义的 clip 名，只把 `Unreal Take` / `Take 001` / `Scene`
+///   这类通用 take 换成文件名；
+/// - 重名追加 ` (2)`、` (3)`，保持稳定顺序。
+///
+/// 已经是 AIR 的输入不走这里（`import_doc` 提前 return）：AIR 里的名字是上次
+/// 导出/合并的结果，重新导出不应被输出文件名覆盖。
+pub fn normalize_action_names(doc: &mut AirDoc, label: &str) -> usize {
+    let count = doc.animations.len();
+    if count == 0 {
+        return 0;
+    }
+    let mut taken: Vec<String> = Vec::with_capacity(count);
+    let mut renamed = 0;
+    for clip in &mut doc.animations {
+        let base = util::action_display_name(&clip.name, label, count);
+        let (name, collision) = util::unique_action_name(&base, &taken);
+        if collision || name != clip.name {
+            renamed += 1;
+            clip.name = name.clone();
+        }
+        taken.push(name);
+    }
+    renamed
 }
 
 /// 编码 AIRB 并回读自检，返回可直接落盘的字节。
@@ -597,6 +627,48 @@ mod tests {
         doc.meshes.push(mesh);
         doc.finalize();
         doc
+    }
+
+    fn animation(name: &str) -> crate::air::AirAnimation {
+        crate::air::AirAnimation {
+            name: name.to_string(),
+            duration: 1.0,
+            tracks: Vec::new(),
+            notifies: Vec::new(),
+            root_motion: None,
+        }
+    }
+
+    #[test]
+    fn export_names_single_action_pack_after_its_file() {
+        let mut doc = sample();
+        doc.animations = vec![animation("Unreal Take")];
+        let renamed = normalize_action_names(&mut doc, "C:/actions/TwinSword_Idle.FBX");
+        assert_eq!(renamed, 1);
+        assert_eq!(doc.animations[0].name, "TwinSword_Idle");
+    }
+
+    #[test]
+    fn export_keeps_meaningful_names_of_multi_clip_files() {
+        let mut doc = sample();
+        doc.animations = vec![animation("Run"), animation("Walk")];
+        assert_eq!(normalize_action_names(&mut doc, "hero.glb"), 0);
+        assert_eq!(doc.animations[0].name, "Run");
+        assert_eq!(doc.animations[1].name, "Walk");
+    }
+
+    #[test]
+    fn export_replaces_generic_takes_and_suffixes_duplicates() {
+        let mut doc = sample();
+        doc.animations = vec![
+            animation("Unreal Take"),
+            animation("Unreal Take"),
+            animation("Take 001"),
+        ];
+        normalize_action_names(&mut doc, "TwinSword.FBX");
+        assert_eq!(doc.animations[0].name, "TwinSword");
+        assert_eq!(doc.animations[1].name, "TwinSword (2)");
+        assert_eq!(doc.animations[2].name, "TwinSword (3)");
     }
 
     #[test]

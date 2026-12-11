@@ -61,7 +61,7 @@ ai-ide 的 3D 资产导入插件：把 `.fbx` / `.glb` / `.gltf` / `.vrm` 解析
 | --- | --- | --- |
 | `inspect_asset` | read | 解析资产并输出 AIR 摘要：网格/材质/贴图/骨骼/动画/包围盒 + 导入期问题清单。只读，不写盘 |
 | `export_asset` | write | 导出 `.air.bin`（AIRB v1 二进制，几何平铺可直灌顶点缓冲）与/或 `.air.json`（便于 diff 与手改），写盘后立即回读校验 |
-| `merge_animations` | write | 把同一套骨架的多个动作文件并进一个骨骼网格体，导出一份包含全部动作包的 AIR（轨道按节点路径/名字映射，重名动作自动改名） |
+| `merge_animations` | write | 把同一套骨架的多个动作文件并进一个骨骼网格体，导出一份包含全部动作包的 AIR（轨道按节点路径/名字映射；动作名用动作包文件名，重名自动追加后缀） |
 | `preview_asset` | write | 生成离线预览：薄 HTML 骨架 + 若干 `.shard.NN.js` 数据分片，浏览器/Electron 直接打开，无需服务器 |
 | `list_assets` | read | 递归扫描工作区目录，列出所有 `.fbx` / `.glb` / `.gltf` / `.vrm`（以及本工具导出的 `.air.bin` / `.air.json`）及体积（`.vrm` 单独标 `VRM`，AIR 标 `AIR`），便于批量导入前摸家底 |
 | `view_render` | read | 插件面板视图入口（`aiide.view/1`）：把资产折成一棵声明式描述树（概览/材质/贴图/动画/骨骼/导入问题/动作按钮）交给宿主面板渲染；省略 `path` 时列出工作区可打开的资产。只读，不解析动画轨道 |
@@ -116,8 +116,10 @@ ai-ide 的 3D 资产导入插件：把 `.fbx` / `.glb` / `.gltf` / `.vrm` 解析
 视口里也能做：工具条 **合并动作 ▾** → **合并动作文件…** 选一个并入当前模型，或
 **合并动作目录…** 选一整个动作包目录（递归收 FBX / GLB / GLTF / VRM / AIR），一次全部并入后
 只重建一次场景。状态条会显示「并入 N 条（重名改名 M，跳过 K 条轨道），当前共 T 条」；
-之后点 **导出 AIR** 导出的就是合并结果（内存里的那份文档）。`Unreal Take` 这类通用 take 名
-会自动改用文件名（`TwinSword_Idle`），不会出现一串 `Unreal Take (2)…(31)`。
+之后点 **导出 AIR** 导出的就是合并结果（内存里的那份文档）。单动作动作包（绝大多数
+FBX）直接使用动作包文件名当动作名（`TwinSword_Idle.FBX` → `TwinSword_Idle`），合并和
+导出都一样；`Unreal Take` / `Take 001` 这类通用 take 名不会再出现在 AIR 里。多动作
+文件仍保留有意义的 clip 名，只有通用 take 会退回文件名。
 
 ## 动作包预览
 
@@ -149,6 +151,9 @@ ai-ide 的 3D 资产导入插件：把 `.fbx` / `.glb` / `.gltf` / `.vrm` 解析
 
 ## 读回导出的 AIR
 导出不是单向的：`.air.bin` / `.air.json` 可以像普通资产一样被本工具重新打开。
+
+导出动作时的命名与合并一致：单动作动作包用文件名（`TwinSword_Attack01.FBX` →
+`TwinSword_Attack01`），不会把 `Unreal Take` 写进 AIR；多动作文件保留有意义的 clip 名。
 
 | 入口 | 行为 |
 |---|---|

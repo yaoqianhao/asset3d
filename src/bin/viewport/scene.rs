@@ -344,6 +344,9 @@ pub fn parse(path: &Path) -> Result<(AirDoc, PathBuf), String> {
     }
     // 分块资产按部件拆开：视口的贴图面板与导出都按「部件 × 槽位」组织。
     crate::parts::split_by_parts(&mut doc);
+    // 与导出共用同一命名口径：单动作动作包用文件名，避免 `Unreal Take` 出现在
+    // 时间轴、导出的 AIR 和合并结果里。
+    crate::export_core::normalize_action_names(&mut doc, &hint);
     Ok((doc, dir))
 }
 

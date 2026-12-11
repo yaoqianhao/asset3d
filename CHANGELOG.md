@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：合并/导出动作统一使用动作包文件名
+
+- 单动作动作包（绝大多数 FBX）在合并、导出、视口载入、插件 `export_asset` 时统一使用文件名作为动作名：`TwinSword_Attack01.FBX` → `TwinSword_Attack01`，不再出现 `Unreal Take` / `Take 001`。
+- 多动作文件保留有意义的 clip 名；只有通用 take 名退回文件名，重名追加 ` (2)`、` (3)`，不会覆盖已有动作。
+- 命名规则集中到 `util::action_pack_stem` / `action_display_name` / `unique_action_name`，合并与导出共用，避免两条链路再次分叉。
+- 单测 +8：文件名去扩展名（含 `.air.bin` / `.air.json`）、单动作优先文件名、多动作保留名字、通用 take 去重、导出重名后缀。
+
 ### 新增：glTF/GLB 动画完整支持 + AIR 批量回归验证
 
 - 新 CLI `asset3d --export-air <资产> [--out-dir <目录>] [--stem <名字>] [--format bin|json|both]`：无宿主批量导出，与 `export_asset` 共用 `export_core` 链（阻断级检查 + 编码 + 写盘前回读自检）。
@@ -66,8 +73,8 @@ AIGC:
 
 - 「合并动作」按钮改成菜单：**合并动作文件…** / **合并动作目录…**。目录模式递归收集 FBX / GLB / GLTF / VRM / AIR，一次全部并入。
 - 批量合并只在最后重建一次场景，并在重建前 `clear_scene()` 释放旧贴图：此前 31 个动作逐个重建会把 9 张 4K 贴图反复上传，直接 `Queue::write_texture: Not enough memory left`。
-- 动作包通用 take 名（`Unreal Take` / `Take 001` / `Scene` / `mixamo.com`）在单动作源文件里改用文件名，合并后是 `TwinSword_Idle` 而不是 `Unreal Take (2)…`。
-- 单测 +2：通用 take 名回退文件名、有意义的名字保持不变。
+- 动作名统一按动作包文件名：单动作源（绝大多数 FBX）合并和导出都使用文件名（`TwinSword_Idle.FBX` → `TwinSword_Idle`），不会再出现 `Unreal Take`；多动作文件保留有意义的 clip 名，只有 `Unreal Take` / `Take 001` / `Scene` / `mixamo.com` 等通用 take 名退回文件名。
+- 单测 +4：单动作优先文件名、多动作保留有意义名字、通用 take 多动作重名追加后缀、导出命名与合并共用同一规则。
 - 实测：`default_male_wardrobe_shape.glb`（17 网格 / 17 材质 / 22 贴图）+ `Animation/Inplace` 31 个 FBX → AIR 31 条动作（名称即文件名）、6231 条轨道，回读自检一致；产物见 `packages/`。
 
 ### 新增：网格菜单（编辑外壳网格）
