@@ -30,6 +30,7 @@ AIGC:
 - **透射 / 体积折射**：`KHR_materials_transmission` / `KHR_materials_volume` 写进 AIR 的 `material_extensions`，thicknessTexture 及其 `KHR_texture_transform` 一起保存；视口改为「不透明场景画到离屏纹理 → 屏幕空间折射」，`PotOfCoalsAnimationPointer` 的 HeatDome 现在能看到 normal / thickness 双贴图反向旋转产生的热浪，自动取景对有体积折射罩的资产抬高俯角。
 - 验证：Khronos glTF-Sample-Assets 153 个基础 `.gltf` 全部导出为 `.air.bin` + `.air.json`，源文件与回读 AIR 截图 153/153 逐像素一致（SSIM 1.0 / MAE 0）；28 个含动画模型在 5%/10%/25%/50%/75% 五个相位全部源↔AIR 一致。报告与截图见 `assets/AIR/`，脚本见 `air_validation/`。
 - 单测：`asset3d` 147 项、`asset3d-gui` 174 项（2 ignored）全绿。
+- 重构（M0.2）：抽出 `asset3d_core` 库目标（`src/lib.rs`），`asset3d` 与 `asset3d-gui` 改为链接它；解析/导出逻辑未改，3 个样本（AnimatedCube / MorphStressTest / PotOfCoalsAnimationPointer）导出的 AIR JSON 与改动前逐字段一致。单测命令改为 `cargo test --release --lib --bin asset3d --bin asset3d-gui`（119 + 28 + 55，2 ignored）。
 
 ### 新增：头发次级运动 + 碰撞烘焙
 

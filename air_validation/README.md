@@ -118,8 +118,8 @@ python air_validation/make_summary.py
 7. **CUBICSPLINE 切线被丢弃**：InterpolationTest 的三条 CubicSpline 轨道此前
    降级为线性。修复：`AirTrack` 保留 in/out 切线，按三次 Hermite 求值。
 
-当前单测：`cargo test --release --bin asset3d` 147 项、
-`cargo test --release --bin asset3d-gui` 174 项（2 ignored）全绿。
+当前单测：`cargo test --release --lib` 119 项、
+`cargo test --release --bin asset3d` 28 项、`cargo test --release --bin asset3d-gui` 55 项（2 ignored）全绿。
 
 ## 能力边界
 
