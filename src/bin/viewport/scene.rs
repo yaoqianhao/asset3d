@@ -2489,6 +2489,7 @@ mod tests {
                 ..Default::default()
             }],
             notifies: Vec::new(),
+            root_motion: None,
         });
         doc
     }

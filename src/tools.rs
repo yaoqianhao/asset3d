@@ -1317,6 +1317,7 @@ mod tests {
                 ..Default::default()
             }],
             notifies: Vec::new(),
+            root_motion: None,
         });
         let anim_delta = estimate_binary_bytes(&animated) - baseline;
         assert_eq!(

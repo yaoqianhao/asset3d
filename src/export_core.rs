@@ -639,6 +639,7 @@ mod tests {
             duration: 1.0,
             tracks: Vec::new(),
             notifies: Vec::new(),
+            root_motion: None,
         });
 
         let bytes = encode_bin(&doc).expect("编码 AIRB");

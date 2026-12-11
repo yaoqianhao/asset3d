@@ -1195,6 +1195,7 @@ fn extract_animations(doc: &mut AirDoc, scene: &ufbx::Scene, index_of: &HashMap<
             duration: 0.0,
             tracks: Vec::new(),
             notifies: Vec::new(),
+            root_motion: None,
         };
         for baked_node in baked.nodes.iter() {
             let Some(&node_index) = index_of.get(&baked_node.element_id) else {

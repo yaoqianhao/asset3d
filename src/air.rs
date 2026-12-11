@@ -304,6 +304,28 @@ pub struct AirAnimation {
     /// 离散事件；旧文件没有这个字段时为空。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notifies: Vec<AirNotify>,
+    /// 根运动（提取后的位移样本）；没有时为空。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_motion: Option<AirRootMotion>,
+}
+
+/// 根运动元数据：根骨骼 + 相对首帧的位移采样。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AirRootMotion {
+    pub bone: u32,
+    #[serde(default)]
+    pub extract_yaw: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<AirRootMotionSample>,
+}
+
+/// 一根根位移采样（世界空间，米；yaw 单位弧度）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct AirRootMotionSample {
+    pub time: f32,
+    pub translation: [f32; 3],
+    #[serde(default)]
+    pub yaw: f32,
 }
 
 /// 动画时间轴上的离散事件（`docs/05-notify-and-events.md` §5）。
@@ -1476,6 +1498,7 @@ mod tests {
             duration: 0.0,
             tracks: vec![ramp_track()],
             notifies: Vec::new(),
+            root_motion: None,
         };
         assert!((clip.effective_duration() - 2.0).abs() < 1e-6);
         // duration 写得比轨道短时按末端兜底；写得长则以 duration 为准。
@@ -1498,6 +1521,7 @@ mod tests {
             duration: 2.0,
             tracks: vec![ramp_track()],
             notifies: Vec::new(),
+            root_motion: None,
         };
         assert!((clip.wrap_time(2.5) - 0.5).abs() < 1e-6);
         assert!((clip.wrap_time(-0.5) - 1.5).abs() < 1e-6);
@@ -1530,6 +1554,7 @@ mod tests {
                 ),
             ],
             notifies: Vec::new(),
+            root_motion: None,
         };
         let mut nodes = vec![AirNode::default()];
         assert_eq!(clip.apply_at(0.5, &mut nodes), 3);
@@ -1563,6 +1588,7 @@ mod tests {
                 ),
             ],
             notifies: Vec::new(),
+            root_motion: None,
         });
         doc.animations[0].tracks[0].node = 7;
         doc.validate();

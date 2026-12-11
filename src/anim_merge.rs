@@ -131,6 +131,7 @@ pub fn merge_into(base: &mut AirDoc, source: &AirDoc, label: &str) -> Result<Mer
             duration: clip.duration,
             tracks,
             notifies: clip.notifies.clone(),
+            root_motion: None,
         });
         report.added_clips += 1;
     }
@@ -408,6 +409,7 @@ mod tests {
                 ..Default::default()
             }],
             notifies: Vec::new(),
+            root_motion: None,
         }
     }
 
