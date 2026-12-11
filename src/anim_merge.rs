@@ -404,6 +404,7 @@ mod tests {
                 interpolation: INTERPOLATION_LINEAR.to_string(),
                 times: vec![0.0, 1.0],
                 values: vec![[0.0, 0.0, 0.0, 1.0]; 2],
+                ..Default::default()
             }],
         }
     }
@@ -584,6 +585,7 @@ mod tests {
             interpolation: INTERPOLATION_LINEAR.to_string(),
             times: vec![0.0],
             values: vec![[0.0, 0.0, 0.0, 1.0]],
+            ..Default::default()
         });
         source.animations = vec![jump];
 

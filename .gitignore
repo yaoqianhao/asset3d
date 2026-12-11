@@ -15,3 +15,12 @@ __pycache__/
 
 # 生成的资产包（体积大，不入库）
 /packages/
+
+# 批量验证产物：153 个模型的 AIR + 截图（约 3.7 GB，本地生成）
+/assets/AIR/
+
+# Khronos glTF 样本集（第三方仓库，按需单独克隆）
+/glTF-Sample-Assets/
+
+# 本机工作区元数据
+/.workbuddy/

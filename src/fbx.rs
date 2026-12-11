@@ -1257,6 +1257,7 @@ fn push_track(
         interpolation: crate::air::INTERPOLATION_LINEAR.to_string(),
         times,
         values,
+        ..Default::default()
     });
 }
 
@@ -1281,6 +1282,7 @@ fn push_rotation_track(clip: &mut AirAnimation, node: u32, keys: &[ufbx::BakedQu
         interpolation: crate::air::INTERPOLATION_LINEAR.to_string(),
         times,
         values,
+        ..Default::default()
     });
 }
 

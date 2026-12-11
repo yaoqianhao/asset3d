@@ -347,8 +347,16 @@ fn export(host: &Host, args: &Value) -> Result<String, ToolError> {
         doc.stats.material_count,
         doc.stats.texture_count,
         doc.stats.skin_count,
-        doc.stats.animation_count
+        doc.total_animation_count()
     ));
+    if doc.morph_animations.len() + doc.pointer_animations.len() > 0 {
+        lines.push(format!(
+            "动画拆分：TRS {} / morph {} / pointer {}",
+            doc.animations.len(),
+            doc.morph_animations.len(),
+            doc.pointer_animations.len()
+        ));
+    }
     if !doc.textures.is_empty() && !embed {
         lines.push(
             "注意：贴图未内嵌（embedTextures=false），加载方需要自己按 source_path 找回贴图。"
@@ -468,7 +476,7 @@ fn merge_animations(host: &Host, args: &Value) -> Result<String, ToolError> {
         doc.stats.material_count,
         doc.stats.texture_count,
         doc.stats.skin_count,
-        doc.stats.animation_count
+        doc.total_animation_count()
     ));
     Ok(lines.join("\n"))
 }
@@ -1306,6 +1314,7 @@ mod tests {
                 interpolation: crate::air::INTERPOLATION_LINEAR.to_string(),
                 times: vec![0.0; 5],
                 values: vec![[0.0, 0.0, 0.0, 1.0]; 4],
+                ..Default::default()
             }],
         });
         let anim_delta = estimate_binary_bytes(&animated) - baseline;

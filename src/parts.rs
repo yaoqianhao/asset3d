@@ -80,6 +80,17 @@ pub fn split_by_parts(doc: &mut AirDoc) -> usize {
         if parts.len() <= 1 {
             continue;
         }
+        // 带 morph target 的网格不拆：morph 增量按「原网格顶点顺序」排列，拆成
+        // 多个部件后每个部件的顶点子集不同，继续共用一份增量会错位（样本集
+        // MorphStressTest 就是 Base + TestMaterial 两个 primitive 共用 8 个 morph）。
+        // 保留多材质段仍能正常渲染；宁可少拆，也不要让 morph 动画看起来没生效。
+        if doc
+            .morph_sets
+            .iter()
+            .any(|set| set.mesh == mesh_index as u32)
+        {
+            continue;
+        }
         // 没有节点挂载就没法建子节点：保留原样（宁可少拆，也不要造出孤儿网格）。
         let Some(node_index) = doc
             .nodes

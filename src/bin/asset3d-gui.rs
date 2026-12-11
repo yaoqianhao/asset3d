@@ -262,6 +262,42 @@ impl SelfTest {
     }
 }
 
+/// 单帧干净截图形态：`ASSET3D_SHOT_OUT=<png>`。
+///
+/// 存在的理由与 [`PoseShots`] 不同：这里要的是「源资产 vs 回读 AIR」的**可逐像素
+/// 对比**证据——同一相机、同一姿态、同一尺寸，且不能有工具条/时间轴/选中框这类
+/// 只在某一侧出现的像素。所以它不要求骨架（静态网格也要能截），载入后把播放头
+/// 钉在 0、隐藏所有 UI 覆盖层，等若干帧稳定后抓客户区，然后退出。
+struct StillShot {
+    out: PathBuf,
+    /// 已画完的帧数：纹理上传、首帧合成与 DWM 呈现各需要一拍。
+    frames: u8,
+    /// 再等几帧才抓（`ASSET3D_SHOT_FRAMES`，默认 6）。
+    wait: u8,
+    /// 已经抓过或已经失败：避免重复落盘。
+    done: bool,
+}
+
+impl StillShot {
+    fn from_env() -> Option<StillShot> {
+        let out = std::env::var_os("ASSET3D_SHOT_OUT")?;
+        if out.is_empty() {
+            return None;
+        }
+        let wait = std::env::var("ASSET3D_SHOT_FRAMES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u8>().ok())
+            .unwrap_or(6)
+            .max(2);
+        Some(StillShot {
+            out: PathBuf::from(out),
+            frames: 0,
+            wait,
+            done: false,
+        })
+    }
+}
+
 /// 播放截帧形态：`ASSET3D_POSE_SHOT=<glb>`。
 ///
 /// 存在的理由只有一个——重定向出来的动画「能不能播、姿态对不对」必须有画面证据，
@@ -392,6 +428,8 @@ fn main() {
     let selftest = SelfTest::from_env();
     // 播放截帧同理：连着跑同一资产时要绕开「已有实例」的置前逻辑。
     let pose_shots = PoseShots::from_env();
+    // 单帧截图 likewise：批处理会连续开同一资产（源文件与 AIR 各一次）。
+    let still_shot = StillShot::from_env();
 
     // 互斥体：托管形态不抢——同一条管道最多一个实例由宿主判（管道已存在就直接连接），
     // 抢了反而会让「IDE 起的视口」和「用户双击的视口」互相打死。
@@ -417,13 +455,13 @@ fn main() {
         //
         // 自测实例给名字加一次性后缀：否则上一轮（还没退干净）的窗口会把这一轮
         // 直接挡回去，验证就成了「什么都不做也算通过」。
-        let key = match (&selftest, &pose_shots) {
-            (Some(selftest), _) => format!(
+        let key = match (&selftest, pose_shots.is_some(), still_shot.is_some()) {
+            (Some(selftest), _, _) => format!(
                 "{}.standalone.selftest.{:x}",
                 win32::INSTANCE_MUTEX,
                 selftest.nonce
             ),
-            (None, Some(_)) => format!(
+            (None, true, _) | (None, false, true) => format!(
                 "{}.standalone.shot.{:x}",
                 win32::INSTANCE_MUTEX,
                 std::time::SystemTime::now()
@@ -431,7 +469,7 @@ fn main() {
                     .map(|elapsed| elapsed.as_nanos() as u64)
                     .unwrap_or(0)
             ),
-            (None, None) => format!(
+            (None, false, false) => format!(
                 "{}.standalone.{:016x}",
                 win32::INSTANCE_MUTEX,
                 hash_path(asset)
@@ -511,6 +549,7 @@ fn main() {
         panel_scroll: 0,
         popup_open: false,
         doc: None,
+        scene: None,
         doc_dir: PathBuf::new(),
         bindings: texmap::Bindings::default(),
         tex_open: false,
@@ -536,6 +575,7 @@ fn main() {
         ui_dirty: true,
         selftest,
         pose_shots,
+        still_shot,
     };
     // 自测驱动另起一条线程：只按节拍投递「下一步」，不碰任何窗口状态。
     // 走事件而不是在事件循环里连跑，是为了每步之间真的过一遍 `RedrawRequested`，
@@ -696,6 +736,8 @@ struct ViewportApp {
     /// 解析后的 AIR。视口必须自己留一份：贴图绑定要改材质的 `base_color_texture`，
     /// 只留合并后的 `Scene` 就改不动了。
     doc: Option<air::AirDoc>,
+    /// 建场景后的顶点/材质数据：morph 动画每帧要基于绑定顶点重算。
+    scene: Option<scene::Scene>,
     /// 源资产所在目录：外部贴图与 `.texmap.json` 都相对它解析。
     doc_dir: PathBuf,
     /// 材质 → 贴图绑定，与源文件旁的 `.texmap.json` 同步。
@@ -745,6 +787,8 @@ struct ViewportApp {
     /// 一条分支都不会多走。
     /// 播放截帧形态的状态：`ASSET3D_POSE_SHOT` 没设就是 `None`。
     pose_shots: Option<PoseShots>,
+    /// 单帧干净截图状态：`ASSET3D_SHOT_OUT` 没设就是 `None`。
+    still_shot: Option<StillShot>,
     selftest: Option<SelfTest>,
 }
 
@@ -828,6 +872,14 @@ impl ViewportApp {
         // `Rig` 只在载入时算一次绑定姿态与轨道，播放期间复用：每帧重建它等于把
         // 整个节点树复制一遍，60fps 下白给。
         let rig = scene.rig.take();
+        let (center, radius) = (scene.center, scene.radius);
+        let (mesh_count, triangle_count, texture_count) =
+            (scene.mesh_count, scene.triangle_count, scene.texture_count);
+        let (joint_count, skinned_vertex_count) =
+            (scene.joint_matrices.len(), scene.skinned_vertex_count);
+        let scene_notes = scene.notes.clone();
+        // 顶点/材质数据留给 morph、可见性与指针动画逐帧改写。
+        self.scene = Some(scene);
         // 播放器状态一律清零：换资产而保留播放头，会取到旧动画的时间点。
         self.time = 0.0;
         self.playing = false;
@@ -852,7 +904,7 @@ impl ViewportApp {
             gfx.set_timeline(None);
         }
         self.rig = rig;
-        self.camera = Orbit::fit(scene.center, scene.radius);
+        self.camera = self.fit_camera(center, radius);
         self.current = Some(path.to_string_lossy().to_string());
         // 先把 0 秒姿态摆正再画：否则第一帧看到的是绑定姿态，和后面播起来的
         // 画面差一个姿势，观感像「点了播放才跳一下」。
@@ -864,17 +916,15 @@ impl ViewportApp {
         eprintln!(
             "asset3d-gui: 已载入 {}（{} 个网格 / {} 个三角形 / {} 张贴图）",
             path.display(),
-            scene.mesh_count,
-            scene.triangle_count,
-            scene.texture_count
+            mesh_count,
+            triangle_count,
+            texture_count
         );
         // 蒙皮单独报一行：资产「有骨骼」和「真的在用骨骼」是两件事，出问题时
         // 第一眼要看的就是这里是不是 0。
-        if !scene.joint_matrices.is_empty() {
+        if joint_count > 0 {
             eprintln!(
-                "asset3d-gui: 蒙皮 {} 个关节矩阵，{} 个顶点参与变形",
-                scene.joint_matrices.len(),
-                scene.skinned_vertex_count
+                "asset3d-gui: 蒙皮 {joint_count} 个关节矩阵，{skinned_vertex_count} 个顶点参与变形"
             );
         }
         // 动画也单独报一行：`n 条动画` 直接决定了「空格按下去有没有反应」。
@@ -896,7 +946,7 @@ impl ViewportApp {
         }
         // 贴图缺失、尺寸超限这类问题不影响开窗，但会让资产看起来是纯色的。
         // 不打出来，用户第一反应就是「视口坏了」。
-        for note in &scene.notes {
+        for note in &scene_notes {
             eprintln!("asset3d-gui: 提示：{note}");
         }
         // 换了资产就要重画工具条 / 时间轴文案（时长、动画名都变了）。
@@ -924,6 +974,7 @@ impl ViewportApp {
         // 贴图绑定是「跟资产走」的状态：资产卸了它必须一起清，否则下一个模型会
         // 沿用上一个的材质下标。
         self.doc = None;
+        self.scene = None;
         self.doc_dir = PathBuf::new();
         self.bindings = texmap::Bindings::default();
         self.tex_selected = None;
@@ -943,6 +994,25 @@ impl ViewportApp {
     //
     // 所有播放控制都走「改状态 → `pose()` 重算矩阵 → 推 GPU → 报 `state`」这一条
     // 路，不另开旁路：否则标题、画面、对端三方各说各话。
+
+    /// 资产是否带「体积折射罩」：这类效果需要看到开口，默认 20° 俯角会把
+    /// 薄罩面压成一条边。只影响自动取景，用户拖动视角后不再改。
+    fn prefers_top_view(&self) -> bool {
+        self.doc.as_ref().is_some_and(|doc| {
+            doc.material_extensions
+                .iter()
+                .any(|extension| extension.transmission > 0.5 && extension.thickness > 0.0)
+        })
+    }
+
+    fn fit_camera(&self, center: glam::Vec3, radius: f32) -> Orbit {
+        let camera = Orbit::fit(center, radius);
+        if self.prefers_top_view() {
+            camera.with_pitch(0.70)
+        } else {
+            camera
+        }
+    }
 
     /// 当前动画时长（秒）。没有骨骼 / 没有动画 / 时长非正，一律 0。
     fn duration(&self) -> f32 {
@@ -974,9 +1044,54 @@ impl ViewportApp {
             return;
         };
         rig.pose_at(animation, time);
+        // 借用到此结束：下面要同时改 `self.scene` 与 `self.gfx`。矩阵/权重都很小，
+        // 复制一份比把借用拆成几段更好读。
+        let joint_matrices = rig.joint_matrices().to_vec();
+        let joint_points = rig.joint_points().to_vec();
+        let morph_weights = rig.morph_weights().to_vec();
+        if std::env::var_os("ASSET3D_SHOT_OUT").is_some() {
+            let active = morph_weights
+                .iter()
+                .filter(|weight| weight.abs() > 1e-6)
+                .count();
+            eprintln!(
+                "asset3d-gui: 姿态 t={:.3}s 动画={:?} morph 非零 {active}/{} 最大 {:.4}",
+                self.time,
+                self.animation,
+                morph_weights.len(),
+                morph_weights
+                    .iter()
+                    .fold(0.0f32, |acc, weight| acc.max(weight.abs()))
+            );
+        }
+        let node_worlds = rig.node_worlds().to_vec();
+        let node_visible = rig.node_visible().to_vec();
+        let material_states = rig.material_states().to_vec();
+        if std::env::var_os("ASSET3D_SHOT_OUT").is_some() {
+            for (index, state) in material_states.iter().enumerate() {
+                let normal_rotation = state.uv[scene::UV_NORMAL].rotation;
+                let thickness_rotation = state.uv[scene::UV_THICKNESS].rotation;
+                if normal_rotation.abs() > 1e-4 || thickness_rotation.abs() > 1e-4 {
+                    eprintln!(
+                        "asset3d-gui:   材质 #{index} normal_rot={normal_rotation:.4} thickness_rot={thickness_rotation:.4}"
+                    );
+                }
+            }
+        }
+        if let Some(scene) = &mut self.scene {
+            // 先复位到绑定顶点并叠 morph（局部增量），再按节点世界矩阵重放
+            // 非蒙皮几何——顺序反了会把 morph 增量也乘两遍节点变换。
+            scene.apply_morph(&morph_weights);
+            scene.apply_node_animation(&node_worlds);
+        }
         if let Some(gfx) = self.gfx.as_mut() {
-            gfx.update_bones(rig.joint_matrices());
-            gfx.update_skeleton(rig.joint_points());
+            gfx.update_bones(&joint_matrices);
+            gfx.update_skeleton(&joint_points);
+            gfx.set_node_visibility(&node_visible);
+            gfx.apply_material_states(&material_states);
+            if let Some(scene) = &self.scene {
+                gfx.update_vertices(&scene.vertices);
+            }
             gfx.set_timeline(progress);
         }
     }
@@ -1726,10 +1841,12 @@ impl ViewportApp {
             }
         };
         let rig = scene.rig.take();
+        let (center, radius) = (scene.center, scene.radius);
         if let Some(gfx) = &mut self.gfx {
             gfx.set_scene(&scene);
         }
         self.apply_mesh_bounds(&scene);
+        self.scene = Some(scene);
         if let Some(rig) = &rig {
             if let Some(gfx) = &mut self.gfx {
                 gfx.set_skeleton(rig.bone_lines(), rig.joint_points());
@@ -1749,7 +1866,7 @@ impl ViewportApp {
         }
         self.rig = rig;
         if refit {
-            self.camera = Orbit::fit(scene.center, scene.radius);
+            self.camera = self.fit_camera(center, radius);
         }
         self.time = self.time.min(self.duration());
         self.pose();
@@ -1759,7 +1876,7 @@ impl ViewportApp {
         }
         eprintln!(
             "asset3d-gui: 场景已按贴图绑定重建（{} 张解码贴图）",
-            scene.texture_count
+            self.scene.as_ref().map(|scene| scene.texture_count).unwrap_or(0)
         );
     }
 
@@ -3745,6 +3862,61 @@ impl ViewportApp {
         }
     }
 
+    /// 推进单帧截图：等若干帧（纹理上传 / 首帧合成 / DWM 呈现）后抓客户区并退出。
+    fn drive_still_shot(&mut self) {
+        let Some(shot) = self.still_shot.as_ref() else {
+            return;
+        };
+        if shot.done || self.current.is_none() || self.gfx.is_none() {
+            return;
+        }
+        if shot.frames < shot.wait {
+            self.redraw();
+            return;
+        }
+        let out = shot.out.clone();
+        let Some(window) = self.window.as_ref() else {
+            return;
+        };
+        let hwnd = hwnd_of(window);
+        if let Some(parent) = out.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Err(err) = std::fs::create_dir_all(parent) {
+                    eprintln!(
+                        "asset3d-gui: 截图目录建不出来（{}）：{err}",
+                        parent.display()
+                    );
+                    if let Some(shot) = self.still_shot.as_mut() {
+                        shot.done = true;
+                    }
+                    std::process::exit(3);
+                }
+            }
+        }
+        match viewport::shot::capture_client(hwnd, &out) {
+            Ok(captured) => {
+                eprintln!(
+                    "asset3d-gui: 截图 → {}（{}×{} via {}）",
+                    out.display(),
+                    captured.width,
+                    captured.height,
+                    captured.method
+                );
+                if let Some(shot) = self.still_shot.as_mut() {
+                    shot.done = true;
+                }
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("asset3d-gui: 截图 {} 失败：{err}", out.display());
+                if let Some(shot) = self.still_shot.as_mut() {
+                    shot.done = true;
+                }
+                std::process::exit(3);
+            }
+        }
+    }
+
     /// 推进一步播放截帧流程。
     ///
     /// 节奏是「设播放头 → 等两帧 → 抓图 → 下一个停靠点」：第一帧可能还在合成 UI
@@ -3913,6 +4085,9 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
             Ok(window) => Arc::new(window),
             Err(err) => {
                 eprintln!("asset3d-gui: 创建窗口失败：{err}");
+                if self.still_shot.is_some() {
+                    std::process::exit(1);
+                }
                 event_loop.exit();
                 return;
             }
@@ -3922,6 +4097,9 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
             Err(err) => {
                 // 建不出 GPU 设备就没有任何可看的：报清楚原因再退，不留在白窗口上。
                 eprintln!("asset3d-gui: {err}");
+                if self.still_shot.is_some() {
+                    std::process::exit(1);
+                }
                 win32::show_error(hwnd_of(&window), "asset3d 视口无法启动", &err);
                 event_loop.exit();
                 return;
@@ -3944,6 +4122,32 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                 if let Err(err) = self.load(&asset) {
                     eprintln!("asset3d-gui: 打开 {} 失败：{err}", asset.display());
                     self.report(0, "load_failed", &err);
+                    if self.still_shot.is_some() {
+                        // 截图表没有可截的画面：直接失败退出，别让批处理脚本
+                        // 等到超时才发现「窗口开着但资产没载入」。
+                        std::process::exit(1);
+                    }
+                } else if self.still_shot.is_some() {
+                    // 对比截图要求确定姿态：默认钉在 0；带动画的回归用
+                    // `ASSET3D_SHOT_TIME=0.5` 截中间姿态，能顺带验证动画/蒙皮有没有
+                    // 在 AIR 往返里丢掉。播放泵始终关着，两次截图才落在同一时刻。
+                    let ratio = std::env::var("ASSET3D_SHOT_TIME")
+                        .ok()
+                        .and_then(|raw| raw.trim().parse::<f32>().ok())
+                        .unwrap_or(0.0)
+                        .clamp(0.0, 1.0);
+                    self.playing = false;
+                    self.time = self.duration() * ratio;
+                    self.last_tick = None;
+                    self.pose();
+                    self.ui_dirty = false;
+                    if let Some(gfx) = &mut self.gfx {
+                        gfx.clear_ui();
+                        gfx.set_timeline(None);
+                        gfx.set_selection_box(None);
+                        gfx.set_skeleton_visible(false);
+                    }
+                    self.redraw();
                 } else if self.duration() > 0.0 {
                     // 独立看图没有对端发 `open{play:true}`：打开一个带动画的资产却停在
                     // 绑定姿态，用户只会以为动画没导进来。这里直接开播，空格随时暂停。
@@ -4021,8 +4225,19 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
             }
             WindowEvent::RedrawRequested => {
                 // 先合成 UI 位图再画 3D：UI 是最后叠上去的一层透明纹理。
-                if self.ui_dirty {
+                if self.ui_dirty && self.still_shot.is_none() {
                     self.refresh_ui();
+                }
+                // 对比截图：每帧都强制撤掉 UI 与选中框。`Resized` 会把 `ui_dirty`
+                // 置回 true，只在载入后清一次挡不住它。
+                if self.still_shot.is_some() {
+                    self.ui_dirty = false;
+                    if let Some(gfx) = &mut self.gfx {
+                        gfx.clear_ui();
+                        gfx.set_timeline(None);
+                        gfx.set_selection_box(None);
+                        gfx.set_skeleton_visible(false);
+                    }
                 }
                 if let Some(gfx) = &mut self.gfx {
                     if let Err(err) = gfx.render(&self.camera) {
@@ -4031,6 +4246,9 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                         // 已经由 `Err` 的文案说清了。
                         eprintln!("asset3d-gui: {err}");
                     }
+                }
+                if let Some(shot) = self.still_shot.as_mut() {
+                    shot.frames = shot.frames.saturating_add(1);
                 }
                 // 第一帧（地板网格）已经在屏幕上了，这时再弹模态对话框：即便用户
                 // 立刻取消，窗口里也有东西可看，而不是一块白板。
@@ -4227,6 +4445,12 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
     /// 只要还在播就推进一步并 `request_redraw`，重绘完又回到这里，形成闭环。
     /// 暂停后返回 `false`，GPU 立刻停下来——静止画面不烧显卡。
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.still_shot.is_some() {
+            // 截图形态自己控制帧节拍：播放泵不能推进播放头，否则源/ AIR 两次
+            // 截图会落在不同姿态上。
+            self.drive_still_shot();
+            return;
+        }
         if self.pose_shots.is_some() {
             // 截帧形态自己控制播放头，播放泵必须停：让它自动前进就抓不到指定时刻。
             self.drive_pose_shots();

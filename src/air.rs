@@ -52,6 +52,18 @@ pub struct AirDoc {
     /// AIR v2：morph 权重动画（与节点 TRS 动画分开）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub morph_animations: Vec<AirMorphAnimation>,
+    /// AIR v2：`KHR_animation_pointer` 动画（材质颜色 / 贴图变换 / 节点可见性等）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pointer_animations: Vec<AirPointerAnimation>,
+    /// 静态贴图变换（`KHR_texture_transform`），按「材质 × 槽位」记录。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texture_transforms: Vec<AirTextureTransform>,
+    /// 材质透射 / 体积扩展（`KHR_materials_transmission` / `KHR_materials_volume`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_extensions: Vec<AirMaterialExtension>,
+    /// 节点初始可见性（`KHR_node_visibility`）；未出现的节点默认可见。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub node_visibility: Vec<AirNodeVisibility>,
     /// AIR v2：发束 / 裙摆 / 衣摆软链。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub soft_chains: Vec<AirSoftChain>,
@@ -291,10 +303,80 @@ pub struct AirAnimation {
     pub tracks: Vec<AirTrack>,
 }
 
+/// `KHR_animation_pointer` 的一条轨道。
+///
+/// `pointer` 保留 glTF 的原始 JSON Pointer（如
+/// `/materials/0/pbrMetallicRoughness/baseColorFactor`）：AIR 不替消费方解释语义，
+/// 只保证时间和值原样到达；视口按已知前缀应用，未知目标可以安全忽略。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirPointerTrack {
+    pub pointer: String,
+    #[serde(default = "default_interpolation", skip_serializing_if = "is_linear_interpolation")]
+    pub interpolation: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub times: Vec<f32>,
+    /// 最多 4 个分量：颜色 4、VEC3 3、贴图 offset/scale 2、rotation/intensity/visible 1。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<[f32; 4]>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirPointerAnimation {
+    pub name: String,
+    pub duration: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tracks: Vec<AirPointerTrack>,
+}
+
+/// `KHR_texture_transform` 的静态值。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirTextureTransform {
+    /// 材质下标。
+    pub material: u32,
+    /// 槽位名：`baseColorTexture` / `normalTexture` / ...
+    pub slot: String,
+    #[serde(default)]
+    pub offset: [f32; 2],
+    #[serde(default)]
+    pub rotation: f32,
+    #[serde(default = "default_uv_scale")]
+    pub scale: [f32; 2],
+    #[serde(default)]
+    pub tex_coord: u32,
+}
+
+fn default_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+/// 材质的透射 / 体积参数。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirMaterialExtension {
+    pub material: u32,
+    /// `KHR_materials_transmission.transmissionFactor`。
+    #[serde(default)]
+    pub transmission: f32,
+    /// `KHR_materials_volume.thicknessFactor`。
+    #[serde(default)]
+    pub thickness: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thickness_texture: Option<u32>,
+}
+
+/// `KHR_node_visibility` 的显式值；缺省节点按可见处理。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirNodeVisibility {
+    pub node: u32,
+    pub visible: bool,
+}
+
 /// 关键帧之间怎么插值。
 pub const INTERPOLATION_LINEAR: &str = "linear";
 /// 保持前一帧到最后（glTF 的 `STEP`）。
 pub const INTERPOLATION_STEP: &str = "step";
+/// 三次 Hermite（glTF 的 `CUBICSPLINE`）：`in_tangents` / `out_tangents` 与
+/// `values` 一一对应，单位是「每秒」。
+pub const INTERPOLATION_CUBIC: &str = "cubic";
 
 fn default_interpolation() -> String {
     INTERPOLATION_LINEAR.to_string()
@@ -320,6 +402,12 @@ pub struct AirTrack {
     pub times: Vec<f32>,
     /// 每个时间点一个值：位移/缩放取前 3 个分量，旋转取 4 个（`x,y,z,w`）。
     pub values: Vec<[f32; 4]>,
+    /// `CUBICSPLINE` 的入切线（每个关键帧一个，单位/秒）；其它插值方式为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_tangents: Vec<[f32; 4]>,
+    /// `CUBICSPLINE` 的出切线（每个关键帧一个，单位/秒）；其它插值方式为空。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub out_tangents: Vec<[f32; 4]>,
 }
 
 impl Default for AirTrack {
@@ -330,6 +418,8 @@ impl Default for AirTrack {
             interpolation: default_interpolation(),
             times: Vec::new(),
             values: Vec::new(),
+            in_tangents: Vec::new(),
+            out_tangents: Vec::new(),
         }
     }
 }
@@ -438,6 +528,37 @@ impl AirTrack {
             return Some(v1);
         }
         let alpha = ((time - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        if self.interpolation == INTERPOLATION_CUBIC
+            && self.in_tangents.len() >= n
+            && self.out_tangents.len() >= n
+        {
+            let dt = t1 - t0;
+            let a2 = alpha * alpha;
+            let a3 = a2 * alpha;
+            let h00 = 2.0 * a3 - 3.0 * a2 + 1.0;
+            let h10 = a3 - 2.0 * a2 + alpha;
+            let h01 = -2.0 * a3 + 3.0 * a2;
+            let h11 = a3 - a2;
+            let out0 = self.out_tangents[left];
+            let in1 = self.in_tangents[left + 1];
+            let mut value = [0.0f32; 4];
+            let components = if self.property_kind() == Some(TrackProperty::Rotation) {
+                4
+            } else {
+                3
+            };
+            for index in 0..components {
+                value[index] = h00 * v0[index]
+                    + h10 * dt * out0[index]
+                    + h01 * v1[index]
+                    + h11 * dt * in1[index];
+            }
+            if self.property_kind() == Some(TrackProperty::Rotation) {
+                return Some(crate::util::normalize_quat(value));
+            }
+            value[3] = 0.0;
+            return Some(value);
+        }
         if self.property_kind() == Some(TrackProperty::Rotation) {
             Some(crate::util::slerp_quat(v0, v1, alpha))
         } else {
@@ -554,6 +675,12 @@ pub struct AirStats {
     pub skin_count: u32,
     pub joint_count: u32,
     pub animation_count: u32,
+    /// morph 权重动画条数（与 `animation_count` 分开统计）。
+    #[serde(default)]
+    pub morph_animation_count: u32,
+    /// `KHR_animation_pointer` 动画条数。
+    #[serde(default)]
+    pub pointer_animation_count: u32,
     /// 几何数据的估算内存占用（顶点属性 + 索引），用于判断能不能一次灌进 GPU。
     pub geometry_bytes: u64,
 }
@@ -583,6 +710,10 @@ impl AirDoc {
             expressions: Vec::new(),
             expression_presets: Vec::new(),
             morph_animations: Vec::new(),
+            pointer_animations: Vec::new(),
+            texture_transforms: Vec::new(),
+            material_extensions: Vec::new(),
+            node_visibility: Vec::new(),
             soft_chains: Vec::new(),
             colliders: Vec::new(),
             garment_groups: Vec::new(),
@@ -605,6 +736,11 @@ impl AirDoc {
 
     pub fn has_errors(&self) -> bool {
         !self.errors.is_empty()
+    }
+
+    /// TRS + morph + pointer 的动画片段总数（面板/摘要用）。
+    pub fn total_animation_count(&self) -> usize {
+        self.animations.len() + self.morph_animations.len() + self.pointer_animations.len()
     }
 
     /// 阻断级问题清单（可直接拼进工具报错正文）。
@@ -630,6 +766,8 @@ impl AirDoc {
             texture_count: self.textures.len() as u32,
             skin_count: self.skins.len() as u32,
             animation_count: self.animations.len() as u32,
+            morph_animation_count: self.morph_animations.len() as u32,
+            pointer_animation_count: self.pointer_animations.len() as u32,
             ..Default::default()
         };
         for mesh in &self.meshes {
@@ -797,12 +935,23 @@ impl AirDoc {
                 if !track.interpolation.is_empty()
                     && !matches!(
                         track.interpolation.as_str(),
-                        INTERPOLATION_LINEAR | INTERPOLATION_STEP
+                        INTERPOLATION_LINEAR | INTERPOLATION_STEP | INTERPOLATION_CUBIC
                     )
                 {
                     issues.push(format!(
                         "{track_label} 的插值方式 `{}` 不认识，按 linear 处理",
                         track.interpolation
+                    ));
+                }
+                if track.interpolation == INTERPOLATION_CUBIC
+                    && (track.in_tangents.len() < track.values.len()
+                        || track.out_tangents.len() < track.values.len())
+                {
+                    issues.push(format!(
+                        "{track_label} 是 CUBICSPLINE 但切线数量不足（in {} / out {} / values {}），按线性处理",
+                        track.in_tangents.len(),
+                        track.out_tangents.len(),
+                        track.values.len()
                     ));
                 }
                 if track.property_kind() == Some(TrackProperty::Rotation) {
@@ -831,6 +980,60 @@ impl AirDoc {
                 issues.push(format!(
                     "{label} 的 duration {:.3}s 短于轨道末端 {tail:.3}s，尾部会被截掉（按末端兜底）",
                     clip.duration
+                ));
+            }
+        }
+        for (pi, clip) in self.pointer_animations.iter().enumerate() {
+            for (ti, track) in clip.tracks.iter().enumerate() {
+                let label = format!(
+                    "pointer 动画 #{pi} `{}` 轨道 #{ti}（{}）",
+                    clip.name, track.pointer
+                );
+                if track.pointer.is_empty() {
+                    errors.push(format!("{label} 的 pointer 为空，播放端无法应用"));
+                }
+                if track.times.len() != track.values.len() {
+                    errors.push(format!(
+                        "{label} 时间点数 {} ≠ 关键值数 {}",
+                        track.times.len(),
+                        track.values.len()
+                    ));
+                }
+                if !matches!(
+                    track.interpolation.as_str(),
+                    INTERPOLATION_LINEAR | INTERPOLATION_STEP
+                ) {
+                    issues.push(format!(
+                        "{label} 的插值方式 `{}` 不认识，按 linear 处理",
+                        track.interpolation
+                    ));
+                }
+            }
+        }
+        for visibility in &self.node_visibility {
+            if visibility.node as usize >= self.nodes.len() {
+                issues.push(format!(
+                    "节点可见性记录指向不存在的节点 {}（节点数 {}）",
+                    visibility.node,
+                    self.nodes.len()
+                ));
+            }
+        }
+        for transform in &self.texture_transforms {
+            if transform.material as usize >= self.materials.len() {
+                issues.push(format!(
+                    "贴图变换记录指向不存在的材质 {}（材质数 {}）",
+                    transform.material,
+                    self.materials.len()
+                ));
+            }
+        }
+        for extension in &self.material_extensions {
+            if extension.material as usize >= self.materials.len() {
+                issues.push(format!(
+                    "透射/体积参数指向不存在的材质 {}（材质数 {}）",
+                    extension.material,
+                    self.materials.len()
                 ));
             }
         }
@@ -890,7 +1093,7 @@ impl AirDoc {
         let s = &self.stats;
         let _ = writeln!(
             out,
-            "  统计      节点 {} / 网格 {} / 顶点 {} / 三角形 {} / 材质 {} / 贴图 {} / 骨骼 {} / 动画 {}",
+            "  统计      节点 {} / 网格 {} / 顶点 {} / 三角形 {} / 材质 {} / 贴图 {} / 骨骼 {} / 动画 {}（morph {}，pointer {}）",
             s.node_count,
             s.mesh_count,
             s.vertex_count,
@@ -898,7 +1101,9 @@ impl AirDoc {
             s.material_count,
             s.texture_count,
             s.skin_count,
-            s.animation_count
+            s.animation_count,
+            s.morph_animation_count,
+            s.pointer_animation_count
         );
         let _ = writeln!(
             out,
@@ -1125,6 +1330,7 @@ mod tests {
             interpolation: INTERPOLATION_LINEAR.to_string(),
             times,
             values,
+            ..Default::default()
         }
     }
 
@@ -1170,6 +1376,30 @@ mod tests {
         assert!(t.is_step());
         assert_eq!(t.sample_at(0.999).unwrap(), [0.0, 0.0, 0.0, 0.0]);
         assert_eq!(t.sample_at(1.0).unwrap(), [10.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn cubic_track_uses_in_and_out_tangents() {
+        // 端点为 0 / 10、切线全 0：中点应是 Hermite 的 smoothstep 5，
+        // 而不是线性 5 以外还带切线外推的其它值。再用非零切线确认真的用了它。
+        let mut t = track(
+            "translation",
+            vec![0.0, 1.0],
+            vec![[0.0, 0.0, 0.0, 0.0], [10.0, 0.0, 0.0, 0.0]],
+        );
+        t.interpolation = INTERPOLATION_CUBIC.to_string();
+        t.in_tangents = vec![[0.0; 4]; 2];
+        t.out_tangents = vec![[0.0; 4]; 2];
+        let mid = t.sample_at(0.5).unwrap();
+        assert!((mid[0] - 5.0).abs() < 1e-5, "{mid:?}");
+        let quarter = t.sample_at(0.25).unwrap();
+        assert!((quarter[0] - 1.5625).abs() < 1e-5, "{quarter:?}");
+
+        // 出切线 10/s：前段被抬高。0.25 处 h10 = 0.25³-2*0.25²+0.25 = 0.140625，
+        // 增量 = h10 * dt * 10 = 1.40625，基础 1.5625 → 2.96875。
+        t.out_tangents[0] = [10.0, 0.0, 0.0, 0.0];
+        let pushed = t.sample_at(0.25).unwrap();
+        assert!((pushed[0] - 2.96875).abs() < 1e-4, "{pushed:?}");
     }
 
     #[test]

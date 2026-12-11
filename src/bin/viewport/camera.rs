@@ -37,6 +37,13 @@ impl Orbit {
         }
     }
 
+    /// 换一个默认俯仰角：俯视资产（例如有体积折射罩的锅）需要看到开口，
+    /// 侧面视角会把薄罩面压成一条边，热浪只剩后沿。
+    pub fn with_pitch(mut self, pitch: f32) -> Self {
+        self.pitch = pitch.clamp(-PITCH_LIMIT, PITCH_LIMIT);
+        self
+    }
+
     /// 鼠标拖动：像素增量 → 弧度。灵敏度 0.01 rad/px，接近其他看模工具的体感。
     pub fn orbit(&mut self, dx: f32, dy: f32) {
         self.yaw -= dx * 0.01;

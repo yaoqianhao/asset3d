@@ -37,8 +37,13 @@ struct Material {
     params: vec4<f32>,
     // x = 有基色贴图，y = 有法线贴图，z = 有打包 ORM，w = 有独立金属度贴图。
     flags: vec4<f32>,
-    // x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w 未用。
+    // x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w = 有厚度贴图。
     flags2: vec4<f32>,
+    // x = transmissionFactor，y = thicknessFactor，zw 未用。
+    volume: vec4<f32>,
+    // 每个贴图槽位 2 个 vec4：offset（xy）与 scale/rotation（xy=scale, z=rotation）。
+    // 顺序：base / normal / metallicRoughness / metallic / roughness / occlusion / emissive / thickness。
+    uv: array<vec4<f32>, 16>,
 };
 
 @group(0) @binding(0) var<uniform> u: Uniforms;
@@ -53,8 +58,12 @@ struct Material {
 @group(1) @binding(6) var roughness_tex: texture_2d<f32>;
 @group(1) @binding(7) var occlusion_tex: texture_2d<f32>;
 @group(1) @binding(8) var emissive_tex: texture_2d<f32>;
+@group(1) @binding(9) var thickness_tex: texture_2d<f32>;
 // 全体关节矩阵，按顶点里的索引随机访问。运行时长度数组，容量由缓冲大小决定。
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
+// 透射 pass 专用：不透明场景的屏幕颜色。
+@group(3) @binding(0) var scene_tex: texture_2d<f32>;
+@group(3) @binding(1) var scene_sampler: sampler;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -136,6 +145,19 @@ fn tangent_basis(world: vec3<f32>, n: vec3<f32>, uv: vec2<f32>) -> TangentBasis 
     return basis;
 }
 
+/// `KHR_texture_transform`：`uv' = offset + rotation * (uv * scale)`。
+fn transform_uv(uv: vec2<f32>, slot: u32) -> vec2<f32> {
+    let offset = m.uv[slot * 2u].xy;
+    let scale_rot = m.uv[slot * 2u + 1u];
+    let scaled = uv * scale_rot.xy;
+    let c = cos(scale_rot.z);
+    let s = sin(scale_rot.z);
+    return vec2<f32>(
+        scaled.x * c - scaled.y * s,
+        scaled.x * s + scaled.y * c,
+    ) + offset;
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var n = normalize(in.normal);
@@ -147,13 +169,22 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         n = -n;
     }
 
+    // 每个槽位独立的 `KHR_texture_transform`：指针动画只改 uniform，不重建管线。
+    let uv_base = transform_uv(in.uv, 0u);
+    let uv_normal = transform_uv(in.uv, 1u);
+    let uv_mr = transform_uv(in.uv, 2u);
+    let uv_metallic = transform_uv(in.uv, 3u);
+    let uv_roughness = transform_uv(in.uv, 4u);
+    let uv_occlusion = transform_uv(in.uv, 5u);
+    let uv_emissive = transform_uv(in.uv, 6u);
+
     // ---- 法线贴图 ----
     if (m.flags.y > 0.5) {
-        let sampled = textureSample(normal_tex, samp, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+        let sampled = textureSample(normal_tex, samp, uv_normal).xyz * 2.0 - vec3<f32>(1.0);
         let scaled = vec2<f32>(sampled.x, sampled.y) * m.params.z;
         // 重正交化：只让贴图扰动 xy，z 由「单位长度」反推，避免贴图本身不归一时法线爆掉。
         let nz = sqrt(max(1.0 - dot(scaled, scaled), 0.0));
-        let basis = tangent_basis(in.world, n, in.uv);
+        let basis = tangent_basis(in.world, n, uv_normal);
         let perturbed = basis.t * scaled.x + basis.b * scaled.y + n * nz;
         if (dot(perturbed, perturbed) > 1e-12) {
             n = normalize(perturbed);
@@ -165,26 +196,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (m.flags.x > 0.5) {
         // 贴图是 sRGB 格式，采样时硬件已转成线性；baseColorFactor 在 glTF 里本就是
         // 线性值，两者直接相乘即物理上说的 albedo。
-        albedo = albedo * textureSample(base_tex, samp, in.uv).rgb;
+        albedo = albedo * textureSample(base_tex, samp, uv_base).rgb;
     }
     var metallic = m.params.x;
     var roughness = clamp(m.params.y, 0.04, 1.0);
     var ao = 1.0;
     if (m.flags.z > 0.5) {
         // glTF 打包 ORM：G = 粗糙度，B = 金属度，R = 遮蔽。
-        let orm = textureSample(mr_tex, samp, in.uv);
+        let orm = textureSample(mr_tex, samp, uv_mr);
         roughness = roughness * orm.g;
         metallic = metallic * orm.b;
         ao = orm.r;
     }
     if (m.flags.w > 0.5) {
-        metallic = metallic * textureSample(metallic_tex, samp, in.uv).r;
+        metallic = metallic * textureSample(metallic_tex, samp, uv_metallic).r;
     }
     if (m.flags2.x > 0.5) {
-        roughness = roughness * textureSample(roughness_tex, samp, in.uv).r;
+        roughness = roughness * textureSample(roughness_tex, samp, uv_roughness).r;
     }
     if (m.flags2.y > 0.5) {
-        ao = textureSample(occlusion_tex, samp, in.uv).r;
+        ao = textureSample(occlusion_tex, samp, uv_occlusion).r;
     }
     metallic = clamp(metallic, 0.0, 1.0);
     roughness = clamp(roughness, 0.04, 1.0);
@@ -193,7 +224,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     var emissive = max(m.emissive.rgb, vec3<f32>(0.0));
     if (m.flags2.z > 0.5) {
-        emissive = emissive * textureSample(emissive_tex, samp, in.uv).rgb;
+        emissive = emissive * textureSample(emissive_tex, samp, uv_emissive).rgb;
+        // 没有 bloom 通道时，把自发光颜色稍微渗进基色，近似“灯罩/煤火把周围
+        // 照亮”的观感；否则热煤只有裂缝发红，和 Sample Viewer 差一截。
+        albedo = mix(albedo, emissive, 0.75);
     }
 
     // ---- 光照：GGX 高光 + Lambert 漫反射 + 环境项 ----
@@ -223,9 +257,40 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
     let rim = pow(1.0 - ndv, 3.0) * 0.10;
 
-    var color = direct + ambient + emissive + vec3<f32>(rim, rim, rim);
+    // 自发光略微提亮：样本里的热煤/灯罩在 tone mapping 后比纯 PBR 更亮，
+    // 不提这一档红色煤火会显得发灰，热折射少了“热源”。
+    var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
     // 轻量色调映射：高光不至于爆成一片白；emissive 很强时也还能看出形状。
     color = color / (color + vec3<f32>(1.0));
     // alpha 恒为 1：本刀不做透明排序，半透明资产按不透明画（只取它的颜色）。
     return vec4<f32>(color, 1.0);
+}
+
+/// 透射 / 体积材质的屏幕空间折射。
+///
+/// HeatDome 这种材质没有可画的不透明颜色：它是一层折射空气。这里用两套
+/// 反向旋转的贴图（normal 制造偏移、thickness 调制强度）采样离屏的不透明场景，
+/// 得到热浪效果；比真正做体积散射便宜，但颜色、运动方向和两图干涉关系与
+/// KHR_animation_pointer 样本一致。
+@fragment
+fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
+    let uv_normal = transform_uv(in.uv, 1u);
+    let uv_thickness = transform_uv(in.uv, 7u);
+    let normal = textureSample(normal_tex, samp, uv_normal).xyz * 2.0 - vec3<f32>(1.0);
+    var thickness = 0.0;
+    if (m.flags2.w > 0.5) {
+        thickness = clamp(textureSample(thickness_tex, samp, uv_thickness).r, 0.0, 1.0);
+    }
+    // 偏移以屏幕比例计；0.004 是极轻的底噪，thickness 让中心热浪明显、边缘收敛。
+    let strength = 0.010 + thickness * (0.045 + clamp(m.volume.y * 10.0, 0.0, 1.0) * 0.045);
+    let dims = vec2<f32>(textureDimensions(scene_tex));
+    let screen = in.clip.xy / dims;
+    // 屏幕 y 向下、切线空间 y 向上，所以 y 取反；越界一律夹到边缘。
+    let offset = vec2<f32>(normal.x, -normal.y) * strength;
+    let refracted = textureSample(
+        scene_tex,
+        scene_sampler,
+        clamp(screen + offset, vec2<f32>(0.002), vec2<f32>(0.998)),
+    );
+    return vec4<f32>(refracted.rgb, 1.0);
 }

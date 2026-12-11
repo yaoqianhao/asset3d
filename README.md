@@ -334,6 +334,20 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 退出码：参数错误 `2`、路径错误 `3`，正常 `0`。
 
+### 无头截图开关
+
+批量回归验证用环境变量驱动，不改变正常看图行为：
+
+| 环境变量 | 作用 |
+| --- | --- |
+| `ASSET3D_SHOT_OUT=<png>` | 载入 `--standalone` 的资产后，把播放头固定、清掉工具条/时间轴/选中框，等若干帧抓客户区并退出 |
+| `ASSET3D_SHOT_FRAMES=<n>` | 抓图前等待的帧数，默认 `6`；纹理上传与首帧呈现各需要一拍 |
+| `ASSET3D_SHOT_TIME=<0..1>` | 播放头停在动画时长的比例处，默认 `0`；用于验证动画/蒙皮随 AIR 往返保留 |
+
+配合 `asset3d --export-air <资产> --out-dir <目录> --format both` 可以无宿主地做
+「源文件截图 ↔ 回读 AIR 截图」的逐像素比对；完整脚本与结果见
+`air_validation/` 与 `assets/AIR/`。
+
 ### 交互
 
 左键拖动转视角、滚轮推拉、`O` 打开文件、把文件拖进窗口直接看、`Esc` 清空。相机是轨道相机，打开资产时按包围球自动取景（`Orbit::fit`），所以不同尺度的资产都不用自己先调距离。
@@ -368,6 +382,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 - **超过 4096×4096 的贴图不解码**：只记一条 `notes` 说清"太大没展开"。为了看一眼资产把 8K 贴图展成 256 MB 像素不划算。
 - **不排序半透明**：baseColor 的 alpha 一律当不透明画。透明资产会显得实心，但不会出现黑洞或前后乱序。
 - **蒙皮跟时间轴走**：顶点带 4 个关节槽位与权重，`group(2)` 一张只读 storage buffer 放 `jointWorld × inverseBindMatrix`，顶点着色器里做线性混合蒙皮；关节矩阵每帧由 `Rig::pose_at` 按播放头重算，所以暂停时是绑定姿态、播放时是当前帧姿态（见下一节）。
+- **四类 GLB/glTF 动画**：节点 TRS（非蒙皮网格按 `animated_world × bind_world⁻¹` 重放顶点，蒙皮网格走关节矩阵）、morph target 权重（CPU 重算顶点后整块上传）、`KHR_animation_pointer`（基色 / 自发光 / 节点可见性 / 五个内置贴图槽位的 `KHR_texture_transform`）、以及 `CUBICSPLINE` 三次 Hermite 插值。三类轨道按动画名合并成一个播放列表，`N` 键在多条动画间循环。
 
 ### 蒙皮（M-UI-4 第二刀）
 
@@ -400,6 +415,20 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 - **时间轴覆盖层**：屏幕空间的四块矩形（轨道底、已播进度、游标、循环/播放状态点），全部走一个无顶点缓冲的 `vertex_index` 着色器，随时长与进度算坐标，不引入任何 UI 库。
 - **没有动画时不空转**：`duration <= 0` 直接把 `playing` 收回 false，避免一个没动画的资产让 `about_to_wait` 无限重绘。
 - **`capabilities` 到这一刀才报 `animated`**：上一刀虽然已经在 GPU 上蒙皮，但画面不随时间变，如实只能说 `static`。能力自述跟着真实行为走，才能让宿主放心缓存与复用视口进程。
+
+### GLB / glTF 动画支持范围
+
+| 通道 | AIR 去向 | 视口行为 |
+| --- | --- | --- |
+| 节点 `translation` / `rotation` / `scale` | `animations[].tracks` | 蒙皮网格走关节矩阵；非蒙皮网格按 `animated_world × bind_world⁻¹` 重放顶点 |
+| morph `weights` | `morph_animations` + `morph_sets` | CPU 按权重累加位置/法线增量，整块重传顶点缓冲 |
+| `KHR_animation_pointer` | `pointer_animations` | 基色 / 自发光 / 节点可见性 / 内置贴图槽位的 `KHR_texture_transform` / 体积厚度贴图 |
+| `KHR_materials_transmission` + `KHR_materials_volume` | `material_extensions` | 离屏不透明场景 + 屏幕空间折射；normal / thickness 双贴图反向旋转复现热浪 |
+| `STEP` / `LINEAR` / `CUBICSPLINE` | `interpolation` + in/out 切线 | step 保持、linear 插值、cubic 走三次 Hermite |
+
+- 播放列表按动画名合并 TRS / morph / pointer 三份数组；`N` 键在全部动画间循环，不再只认第一条。
+- 静态 `KHR_texture_transform` 也写进 AIR 并由着色器逐槽位应用，所以带 UV 变换的材质在源文件与回读 AIR 两侧一致。
+- 已知边界：只切灯光可见性的动画（`LightVisibility`）在固定方向光视口里没有像素变化；被不透明玻璃遮住的秒针（`ChronographWatch`）与镜头外的城市小物体（`VirtualCity`）同理——动画数据和时间轴都在，缺的是对应材质/取景能力。
 
 ## 宿主约束：单帧 1 MiB 与预览分片
 

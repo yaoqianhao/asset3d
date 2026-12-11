@@ -147,7 +147,7 @@ fn overview(rel: &str, doc: &AirDoc) -> Value {
         stat("贴图", &stats.texture_count.to_string()),
         stat("骨骼", &stats.skin_count.to_string()),
         stat("关节", &stats.joint_count.to_string()),
-        stat("动画", &stats.animation_count.to_string()),
+        stat("动画", &doc.total_animation_count().to_string()),
         stat("几何字节", &util::format_bytes(stats.geometry_bytes)),
     ];
 
@@ -456,11 +456,17 @@ fn rev_of(rel: &str, doc: &AirDoc) -> u64 {
         doc.stats.vertex_count,
         doc.stats.triangle_count,
         doc.stats.material_count,
-        doc.stats.animation_count
+        doc.total_animation_count()
     ),
     );
     feed(&mut hash, &doc.errors.len().to_string());
     feed(&mut hash, &doc.issues.len().to_string());
+    for animation in doc.morph_animations.iter().take(8) {
+        feed(&mut hash, &animation.name);
+    }
+    for animation in doc.pointer_animations.iter().take(8) {
+        feed(&mut hash, &animation.name);
+    }
     for material in doc.materials.iter().take(8) {
         feed(&mut hash, &material.name);
         feed(&mut hash, &format!("{:.3}", material.roughness));

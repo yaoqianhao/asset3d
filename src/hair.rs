@@ -447,6 +447,7 @@ pub fn bake(doc: &mut AirDoc, options: &HairOptions) -> Result<HairReport, Strin
                 interpolation: "linear".to_string(),
                 times: times[..count].to_vec(),
                 values: translations[..count].to_vec(),
+                ..Default::default()
             });
             clip.tracks.push(crate::air::AirTrack {
                 node: bone,
@@ -454,6 +455,7 @@ pub fn bake(doc: &mut AirDoc, options: &HairOptions) -> Result<HairReport, Strin
                 interpolation: "linear".to_string(),
                 times: times[..count].to_vec(),
                 values: rotations[..count].to_vec(),
+                ..Default::default()
             });
             report.keys += count;
         }
@@ -530,6 +532,7 @@ mod tests {
                     [0.0, 0.7071068, 0.0, 0.7071068],
                     [0.0, 0.0, 0.0, 1.0],
                 ],
+                ..Default::default()
             }],
         });
         doc

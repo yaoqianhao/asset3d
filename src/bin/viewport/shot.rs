@@ -6,8 +6,10 @@
 //!
 //! 抓法按可靠性排序，逐级降级，任何一级拿到「不是纯色」的图就收工：
 //!
-//! 1. `PrintWindow` + `PW_RENDERFULLCONTENT(2)`：DWM 合成后的窗口内容，最快；
-//! 2. `PrintWindow` + `PW_CLIENTONLY(1)`：老式 GDI 路径，部分驱动上比 2 更灵；
+//! 1. `PrintWindow` + `PW_CLIENTONLY(1)`：只要客户区，不带标题栏与边框。截图要拿
+//!    来做逐像素对比，标题栏里的文件名（`.gltf` vs `.air.bin`）会平白制造差异；
+//! 2. `PrintWindow` + `PW_RENDERFULLCONTENT(2)`：DWM 合成后的窗口内容，最快；
+//!    部分驱动只认这条，但它会把非客户区一起画进客户区大小的位图；
 //! 3. 屏幕 DC 上 `BitBlt` 窗口客户区（先 `ClientToScreen` 换算）：wgpu 的 flip-model
 //!    交换链不进重定向表面时，只有这条路能拿到真实像素。
 //!
@@ -130,7 +132,7 @@ pub fn capture_client(hwnd: isize, target: &Path) -> Result<Shot, String> {
     }
 
     let mut last_err = String::new();
-    for method in ["PrintWindow:full", "PrintWindow:client", "screen:blit"] {
+    for method in ["PrintWindow:client", "PrintWindow:full", "screen:blit"] {
         match grab(hwnd, width, height, method) {
             Ok((rgba, uniform)) => {
                 if uniform {

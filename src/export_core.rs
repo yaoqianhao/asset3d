@@ -68,7 +68,13 @@ pub fn import_doc(source: &Path) -> Result<AirDoc, String> {
             // 直接按目录拼接即可（`join` 遇到绝对路径会自动替换 base）。
             let base: PathBuf = source.parent().map(Path::to_path_buf).unwrap_or_default();
             let mut fetch = |rel: &str| -> Option<Vec<u8>> {
-                let candidate = base.join(rel);
+                // glTF 的 `uri` 按 URI 编码（`Normal%20Map.png`），磁盘上的文件名
+                // 是解码后的空格。直接 `join` 原串会把带空格的贴图全部漏掉——
+                // 样本集 `Box With Spaces` 正是这种资产：源资产有 logo 贴图，
+                // 导出的 AIR 却退回纯灰。视口侧的 `read_sibling` 早已解码，这里
+                // 是导出链漏掉的一处。
+                let decoded = percent_decode(rel);
+                let candidate = base.join(decoded);
                 std::fs::read(&candidate).ok()
             };
             crate::gltf::import(&mut doc, &bytes, &hint, true, true, &mut fetch)?;
@@ -157,6 +163,29 @@ pub fn export_loader(target: &Path) -> Result<u64, String> {
     let source = render_loader()?;
     write_bytes(target, source.as_bytes())?;
     Ok(source.len() as u64)
+}
+
+/// `%20` 这类 URI 转义：glTF 的外部 `uri` 按 URI 编码，磁盘文件名是解码后的。
+///
+/// 只处理百分号转义，不做完整 URI 解析：调用方已经在本地目录拼接，`://` /
+/// `data:` 由解析器自己处理（不会走到这里）。
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok();
+            if let Some(byte) = hex.and_then(|hex| u8::from_str_radix(hex, 16).ok()) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
 }
 
 fn write_bytes(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -258,6 +287,11 @@ pub fn verify(expected: &AirDoc, actual: &AirDoc) -> Result<(), String> {
         || expected.textures.len() != actual.textures.len()
         || expected.skins.len() != actual.skins.len()
         || expected.animations.len() != actual.animations.len()
+        || expected.morph_animations.len() != actual.morph_animations.len()
+        || expected.pointer_animations.len() != actual.pointer_animations.len()
+        || expected.texture_transforms.len() != actual.texture_transforms.len()
+        || expected.material_extensions.len() != actual.material_extensions.len()
+        || expected.node_visibility.len() != actual.node_visibility.len()
     {
         return Err(format!(
             "自检失败：结构长度不一致（节点 {}→{}、材质 {}→{}、贴图 {}→{}、蒙皮 {}→{}、动画 {}→{}）",
@@ -563,6 +597,19 @@ mod tests {
         doc.meshes.push(mesh);
         doc.finalize();
         doc
+    }
+
+    #[test]
+    fn percent_encoded_gltf_uri_decodes_for_local_reads() {
+        // glTF 的 `images[].uri` 是 URI：磁盘文件名是空格，JSON 里写 `%20`。
+        // 不解码时 `Box With Spaces` 的三张贴图全部读不到，AIR 退回纯灰。
+        assert_eq!(percent_decode("Normal%20Map.png"), "Normal Map.png");
+        assert_eq!(
+            percent_decode("glTF%20Logo%20With%20Spaces.png"),
+            "glTF Logo With Spaces.png"
+        );
+        assert_eq!(percent_decode("100%.png"), "100%.png");
+        assert_eq!(percent_decode("a%zzb.png"), "a%zzb.png");
     }
 
     /// 贴图 MIME 为空（外部贴图已丢失）时也要能编码 + 回读。

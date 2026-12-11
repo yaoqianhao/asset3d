@@ -17,6 +17,20 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：glTF/GLB 动画完整支持 + AIR 批量回归验证
+
+- 新 CLI `asset3d --export-air <资产> [--out-dir <目录>] [--stem <名字>] [--format bin|json|both]`：无宿主批量导出，与 `export_asset` 共用 `export_core` 链（阻断级检查 + 编码 + 写盘前回读自检）。
+- 新截图开关 `ASSET3D_SHOT_OUT` / `ASSET3D_SHOT_FRAMES` / `ASSET3D_SHOT_TIME`：视口载入后固定姿态、清除工具条/时间轴/选中框，抓客户区 PNG 后退出；`SHOT_TIME` 用于动画中间姿态验证。
+- 修复 `util::sniff_container` 只扫头部 2 KiB 的问题：`asset3d` 的 153 个 glTF 样本中有 37 个的 `"asset"` 在 2 KiB 之后（最远 167 KiB），原实现会误报「无法识别的 3D 容器」；现回退解析顶层 JSON 核对键。
+- 修复 `export_core::import_doc` 不解码 glTF URI 转义的问题：`Box With Spaces` 的 `Normal%20Map.png` 等三张贴图在导出时全部丢失、AIR 退回纯灰；现先做百分号解码。
+- **动画补齐 1：非蒙皮节点 TRS**。视口之前把节点世界矩阵烘进顶点，运行时只更新蒙皮关节矩阵，AnimatedCube / BoxAnimated / InterpolationTest 等“节点动、网格不动”的动画完全看不到。现在记录每个网格实例的节点与绑定世界矩阵，每帧按 `animated_world × bind_world⁻¹` 重放非蒙皮顶点。
+- **动画补齐 2：morph 权重**。`morph_animations` 之前只进 AIR、视口不消费。现在与 TRS/pointer 合并成统一动画列表，按权重重算顶点位置/法线并上传；`parts::split_by_parts` 不再拆带 morph set 的网格（MorphStressTest 的增量曾与拆分后顶点错位）。
+- **动画补齐 3：`KHR_animation_pointer`**。AIR 新增 `pointer_animations` / `texture_transforms` / `node_visibility`；视口支持基色、自发光、节点显隐与五个内置贴图槽位的 `KHR_texture_transform`（offset/scale/rotation 进材质 uniform，着色器逐槽位采样）。
+- **动画补齐 4：CUBICSPLINE**。`AirTrack` 保留 in/out 切线，按三次 Hermite 求值，不再降级线性。
+- **透射 / 体积折射**：`KHR_materials_transmission` / `KHR_materials_volume` 写进 AIR 的 `material_extensions`，thicknessTexture 及其 `KHR_texture_transform` 一起保存；视口改为「不透明场景画到离屏纹理 → 屏幕空间折射」，`PotOfCoalsAnimationPointer` 的 HeatDome 现在能看到 normal / thickness 双贴图反向旋转产生的热浪，自动取景对有体积折射罩的资产抬高俯角。
+- 验证：Khronos glTF-Sample-Assets 153 个基础 `.gltf` 全部导出为 `.air.bin` + `.air.json`，源文件与回读 AIR 截图 153/153 逐像素一致（SSIM 1.0 / MAE 0）；28 个含动画模型在 5%/10%/25%/50%/75% 五个相位全部源↔AIR 一致。报告与截图见 `assets/AIR/`，脚本见 `air_validation/`。
+- 单测：`asset3d` 147 项、`asset3d-gui` 174 项（2 ignored）全绿。
+
 ### 新增：头发次级运动 + 碰撞烘焙
 
 - 新模块 `src/hair.rs`：识别头发骨链（名字含 `hair` / `ponytail` / `braid` 等），虚拟挂到头骨，逐帧跟随 + 惯性 + 重力，并用头/颈/胸/肩球体做碰撞推离；结果写成每条动作的 `translation` / `rotation` 轨道。

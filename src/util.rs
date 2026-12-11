@@ -137,9 +137,22 @@ pub fn sniff_container(path: &str, bytes: &[u8]) -> Result<Container, String> {
         });
     }
     if text.trim_start().starts_with('{') {
-        // .gltf 是纯 JSON；能落到这里说明是文本 glTF（JSON 的 asset.version 是 2.x）
+        // .gltf 是纯 JSON；能落到这里说明是文本 glTF（JSON 的 asset.version 是 2.x）。
+        //
+        // 不能只在头部 2 KiB 里找键：`asset` 在 glTF 里的位置不受约束，导出器常把
+        // 体积最大的 `accessors` 放在前面。样本集里 `CarConcept.gltf` 的 `"asset"`
+        // 就在 167 KiB 处，头部窗口扫描会把它判成「无法识别的容器」。这里先走
+        // 便宜的头部快路径（绝大多数小文件命中），不命中再解析顶层对象核对键。
         if text.contains("\"asset\"") || text.contains("\"meshes\"") || text.contains("\"scenes\"") {
             return Ok(Container::Gltf);
+        }
+        if let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) {
+            if value.get("asset").is_some()
+                || value.get("meshes").is_some()
+                || value.get("scenes").is_some()
+            {
+                return Ok(Container::Gltf);
+            }
         }
     }
     let ext = extension(path);
@@ -699,6 +712,28 @@ mod tests {
         assert!(probe_image_size(&broken).is_none());
         // 截断：越界一律返回 None，不 panic。
         assert!(probe_image_size(&tiff_header(true, 8, 8)[..9]).is_none());
+    }
+
+    #[test]
+    fn gltf_with_late_asset_key_is_still_sniffed() {
+        // `asset` 不是必须在文件开头：导出器常先把巨大的 `accessors` 放前面。
+        // 样本集 `CarConcept.gltf` 的 `"asset"` 在 167 KiB 处，任何固定头部窗口
+        // 都会漏；嗅探必须回退到解析顶层对象。
+        let mut json = String::from("{\"accessors\":[");
+        for index in 0..600 {
+            if index > 0 {
+                json.push(',');
+            }
+            json.push_str("{\"bufferView\":0,\"componentType\":5126,\"count\":1,\"type\":\"SCALAR\"}");
+        }
+        json.push_str("],\"asset\":{\"version\":\"2.0\"},\"scenes\":[]}");
+        assert!(json.find("\"asset\"").unwrap() > 2048);
+        assert_eq!(
+            sniff_container("late.gltf", json.as_bytes()),
+            Ok(Container::Gltf)
+        );
+        // 普通 JSON 不能被当成 glTF：没有 asset / meshes / scenes 就不是。
+        assert!(sniff_container("other.gltf", b"{\"foo\":\"bar\"}").is_err());
     }
 
     #[test]

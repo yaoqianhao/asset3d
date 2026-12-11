@@ -21,7 +21,10 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
-use crate::air::{AirAnimation, AirDoc, AirMaterial, AirNode, AirTexture, MaterialPart};
+use crate::air::{
+    AirAnimation, AirDoc, AirMaterial, AirMorphAnimation, AirNode, AirPointerAnimation, AirTexture,
+    MaterialPart,
+};
 
 /// 贴图长边上限（4096）。GPU 的 `max_texture_dimension_2d` 保底值就是 4096，
 /// 同时把 RGBA8 展开面积压到 64 Mi 像素（256 MB）。
@@ -85,6 +88,87 @@ pub struct Material {
     pub emissive: [f32; 3],
     pub metallic: f32,
     pub roughness: f32,
+    /// `KHR_materials_transmission.transmissionFactor`。
+    pub transmission: f32,
+    /// `KHR_materials_volume.thicknessFactor`。
+    pub thickness: f32,
+    pub thickness_texture: Option<Arc<TexImage>>,
+    /// 每个贴图槽位的 `KHR_texture_transform`；animatable。
+    pub uv: [UvTransform; UV_SLOT_COUNT],
+}
+
+/// 贴图槽位在材质 UV 变换数组里的下标。顺序与 `shader.wgsl` 的 `Material.uv` 一致。
+pub const UV_BASE_COLOR: usize = 0;
+pub const UV_NORMAL: usize = 1;
+pub const UV_METALLIC_ROUGHNESS: usize = 2;
+pub const UV_METALLIC: usize = 3;
+pub const UV_ROUGHNESS: usize = 4;
+pub const UV_OCCLUSION: usize = 5;
+pub const UV_EMISSIVE: usize = 6;
+/// 体积厚度贴图（`KHR_materials_volume.thicknessTexture`）。
+pub const UV_THICKNESS: usize = 7;
+pub const UV_SLOT_COUNT: usize = 8;
+
+/// `KHR_texture_transform` 的运行时值。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UvTransform {
+    pub offset: [f32; 2],
+    pub rotation: f32,
+    pub scale: [f32; 2],
+    pub valid: bool,
+}
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            rotation: 0.0,
+            scale: [1.0, 1.0],
+            valid: false,
+        }
+    }
+}
+
+impl UvTransform {
+    fn from_air(transform: &crate::air::AirTextureTransform) -> Self {
+        Self {
+            offset: transform.offset,
+            rotation: transform.rotation,
+            scale: transform.scale,
+            valid: true,
+        }
+    }
+}
+
+/// 可动画的材质状态：指针动画只改这几项，贴图/系数保持不动。
+#[derive(Debug, Clone, Copy)]
+pub struct MaterialState {
+    pub base_color: [f32; 4],
+    pub emissive: [f32; 3],
+    pub uv: [UvTransform; UV_SLOT_COUNT],
+}
+
+impl Default for MaterialState {
+    fn default() -> Self {
+        Self {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            emissive: [0.0, 0.0, 0.0],
+            uv: [UvTransform::default(); UV_SLOT_COUNT],
+        }
+    }
+}
+
+/// `KHR_animation_pointer` 的贴图槽位名 → `MaterialState.uv` 下标。
+pub fn uv_slot(slot: &str) -> Option<usize> {
+    match slot {
+        "baseColorTexture" => Some(UV_BASE_COLOR),
+        "normalTexture" => Some(UV_NORMAL),
+        "metallicRoughnessTexture" => Some(UV_METALLIC_ROUGHNESS),
+        "occlusionTexture" => Some(UV_OCCLUSION),
+        "emissiveTexture" => Some(UV_EMISSIVE),
+        "thicknessTexture" => Some(UV_THICKNESS),
+        _ => None,
+    }
 }
 
 /// 一段同材质的索引区间。`index_start` 是**全局索引缓冲**里的偏移，不是 mesh 内偏移。
@@ -94,6 +178,8 @@ pub struct ScenePart {
     pub material: Material,
     /// 这一段来自哪个网格（贴图面板切换/高亮与调试用）。
     pub mesh: usize,
+    /// 这一段来自哪个节点：`KHR_node_visibility` 按节点隐藏。
+    pub node: u32,
 }
 
 impl Material {
@@ -115,13 +201,65 @@ impl Material {
             emissive: [0.0, 0.0, 0.0],
             metallic: 0.0,
             roughness: 0.85,
+            transmission: 0.0,
+            thickness: 0.0,
+            thickness_texture: None,
+            uv: [UvTransform::default(); UV_SLOT_COUNT],
         }
     }
 }
 
+/// 一个 morph target 的位置/法线增量（与 mesh 顶点一一对应）。
+pub struct SceneMorphTarget {
+    pub positions: Vec<Vec3>,
+    pub normals: Option<Vec<Vec3>>,
+}
+
+/// 一个网格的 morph 集合；`weight_offset` 是它在平铺权重数组里的起点。
+pub struct SceneMorphSet {
+    pub targets: Vec<SceneMorphTarget>,
+    pub default_weights: Vec<f32>,
+    pub weight_offset: usize,
+}
+
+/// 一个网格实例 → 合并顶点流中的一段；同一个 mesh 被多个节点实例化时会有多条。
+pub struct MorphInstance {
+    pub vertex_start: usize,
+    pub vertex_count: usize,
+    pub set: usize,
+    /// 蒙皮网格的顶点保留 mesh 局部空间，morph 增量也按局部空间加；
+    /// 非蒙皮网格已经烘进世界矩阵，增量要先变换。
+    pub skinned: bool,
+    pub world: Mat4,
+    pub normal_matrix: Mat3,
+}
+
+/// 合并顶点流中的一段属于哪个场景节点，以及建场景时的绑定世界矩阵。
+///
+/// 非蒙皮网格的顶点已被烘成世界坐标；节点 TRS 动画每帧用
+/// `animated_world × bind_world⁻¹` 把它们整体搬过去。蒙皮网格跳过（关节矩阵负责）。
+pub struct NodeInstance {
+    pub vertex_start: usize,
+    pub vertex_count: usize,
+    pub node: u32,
+    pub skinned: bool,
+    pub bind_world: Mat4,
+}
+
 /// 一份可画的场景：合并后的顶点/索引 + 按材质切好的分区 + 取景用的包围球。
 pub struct Scene {
+    /// 当前（可能已被 morph 改写）的顶点。
     pub vertices: Vec<Vertex>,
+    /// 未经 morph 的绑定顶点；每帧从它重算，避免权重来回拖时累积漂移。
+    pub base_vertices: Vec<Vertex>,
+    /// morph 目标（按 `doc.morph_sets` 顺序平铺），供权重变化时重算顶点。
+    pub morph_sets: Vec<SceneMorphSet>,
+    /// 每个被画出来的网格实例对应哪段顶点、哪个 morph set。
+    pub morph_instances: Vec<MorphInstance>,
+    /// 每个网格实例的节点与绑定世界矩阵，供非蒙皮节点动画重放。
+    pub node_instances: Vec<NodeInstance>,
+    /// 节点初始可见性（父节点不可见时子树也不可见）。
+    pub node_visible: Vec<bool>,
     pub indices: Vec<u32>,
     pub parts: Vec<ScenePart>,
     /// 每个网格在世界空间的包围盒 `(mesh 下标, min, max)`：贴图面板切到某个部件时，
@@ -244,6 +382,42 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
     let mut max = Vec3::splat(f32::NEG_INFINITY);
     let mut missing_skin_notes = 0usize;
 
+    // morph 目标按 `doc.morph_sets` 顺序平铺；视口与 `Rig` 用同一顺序，
+    // 权重数组才能直接按下标写入。
+    let mut morph_sets: Vec<SceneMorphSet> = Vec::with_capacity(doc.morph_sets.len());
+    let mut morph_set_of_mesh: HashMap<u32, usize> = HashMap::new();
+    let mut morph_weight_offset = 0usize;
+    for set in &doc.morph_sets {
+        let targets: Vec<SceneMorphTarget> = set
+            .targets
+            .iter()
+            .map(|target| SceneMorphTarget {
+                positions: target
+                    .positions
+                    .iter()
+                    .map(|position| Vec3::from_array(*position))
+                    .collect(),
+                normals: target.normals.as_ref().map(|normals| {
+                    normals
+                        .iter()
+                        .map(|normal| Vec3::from_array(*normal))
+                        .collect()
+                }),
+            })
+            .collect();
+        let count = targets.len();
+        morph_set_of_mesh.insert(set.mesh, morph_sets.len());
+        morph_sets.push(SceneMorphSet {
+            targets,
+            default_weights: set.default_weights.clone(),
+            weight_offset: morph_weight_offset,
+        });
+        morph_weight_offset += count;
+    }
+    let mut morph_instances: Vec<MorphInstance> = Vec::new();
+    let mut node_instances: Vec<NodeInstance> = Vec::new();
+    let node_visible = resolve_node_visibility(doc);
+
     for node in &doc.nodes {
         let Some(mesh_index) = node.mesh else { continue };
         let Some(mesh) = doc.meshes.get(mesh_index as usize) else {
@@ -264,6 +438,7 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
             }
         };
         let base = vertices.len() as u32;
+        let skinned_before = skinned_vertex_count;
         // 这个网格自己的世界空间包围盒（高亮框用），与全局取景盒分开累计。
         let mut mesh_min = Vec3::splat(f32::INFINITY);
         let mut mesh_max = Vec3::splat(f32::NEG_INFINITY);
@@ -387,6 +562,27 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
             });
         }
 
+        let instance_skinned = skinned_vertex_count > skinned_before;
+        // 记录这个实例的顶点段与节点：节点 TRS 动画每帧按它搬非蒙皮几何。
+        node_instances.push(NodeInstance {
+            vertex_start: base as usize,
+            vertex_count: vertices.len() - base as usize,
+            node: node.index,
+            skinned: instance_skinned,
+            bind_world: world,
+        });
+        // 记录这个实例的顶点段与 morph set：目标可能是同一 mesh 的多个节点实例。
+        if let Some(set) = morph_set_of_mesh.get(&(mesh_index as u32)).copied() {
+            morph_instances.push(MorphInstance {
+                vertex_start: base as usize,
+                vertex_count: vertices.len() - base as usize,
+                set,
+                skinned: instance_skinned,
+                world,
+                normal_matrix,
+            });
+        }
+
         // 索引可能指向不存在的顶点（畸形资产）：逐条过一遍，宁缺勿崩。
         let limit = mesh.positions.len() as u32;
         let mesh_triangles = (mesh.indices.len() / 3) as u32;
@@ -413,6 +609,7 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
                     index_count: count,
                     material,
                     mesh: mesh_index as usize,
+                    node: node.index,
                 });
             }
         };
@@ -472,10 +669,16 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
     // 骨架视图复用上面算好的绑定姿态矩阵：绑定姿态只是「时间轴上的一条特例」，
     // 单独再算一遍既有第二份真相，也可能与包围盒口径漂开。
     let rig = Rig::new(doc, &skin_offsets, &joint_matrices);
+    let base_vertices = vertices.clone();
 
     Ok(Scene {
         triangle_count: indices.len() / 3,
         vertices,
+        base_vertices,
+        morph_sets,
+        morph_instances,
+        node_instances,
+        node_visible,
         indices,
         parts,
         mesh_bounds,
@@ -540,6 +743,145 @@ fn build_joint_matrices(
     (matrices, offsets)
 }
 
+impl Scene {
+    /// 平铺权重数组的总长度（= 所有 morph set 的 target 数）。
+    pub fn morph_weight_count(&self) -> usize {
+        self.morph_sets
+            .iter()
+            .map(|set| set.targets.len())
+            .sum()
+    }
+
+    /// 按权重重算顶点位置/法线。没有 morph 时是空操作。
+    ///
+    /// 先从 `base_vertices` 整体恢复再叠加，保证拖时间轴来回扫不会累积漂移；
+    /// 权重数组按 `doc.morph_sets` 顺序平铺，与 `Rig` 的求值顺序一致。
+    pub fn apply_morph(&mut self, weights: &[f32]) {
+        // 先从绑定顶点恢复，保证节点动画是在「干净底图」上重放；否则一帧帧
+        // 叠加会把顶点越推越远。
+        self.vertices.clone_from(&self.base_vertices);
+        if self.morph_instances.is_empty() || weights.is_empty() {
+            return;
+        }
+        for instance in &self.morph_instances {
+            let Some(set) = self.morph_sets.get(instance.set) else {
+                continue;
+            };
+            for (target_index, target) in set.targets.iter().enumerate() {
+                let weight = weights
+                    .get(set.weight_offset + target_index)
+                    .copied()
+                    .unwrap_or(0.0);
+                if !weight.is_finite() || weight.abs() < 1e-8 {
+                    continue;
+                }
+                let end = (instance.vertex_start + instance.vertex_count)
+                    .min(self.vertices.len())
+                    .min(self.base_vertices.len());
+                for local_index in instance.vertex_start..end {
+                    let Some(delta) = target.positions.get(local_index - instance.vertex_start)
+                    else {
+                        break;
+                    };
+                    let delta = if instance.skinned {
+                        *delta
+                    } else {
+                        instance.world.transform_vector3(*delta)
+                    };
+                    let vertex = &mut self.vertices[local_index];
+                    vertex.pos[0] += delta.x * weight;
+                    vertex.pos[1] += delta.y * weight;
+                    vertex.pos[2] += delta.z * weight;
+                    if let Some(normals) = &target.normals {
+                        let Some(normal_delta) = normals.get(local_index - instance.vertex_start)
+                        else {
+                            continue;
+                        };
+                        let normal_delta = if instance.skinned {
+                            *normal_delta
+                        } else {
+                            instance.normal_matrix * *normal_delta
+                        };
+                        let normal = Vec3::from_array(vertex.normal) + normal_delta * weight;
+                        if normal.length_squared() > 1e-12 {
+                            vertex.normal = normal.normalize().to_array();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 非蒙皮网格的节点 TRS 动画：`delta = animated_world × bind_world⁻¹`。
+    ///
+    /// 顶点已经烘成绑定世界坐标，乘这个 delta 就是「节点动到哪儿，顶点跟到哪儿」。
+    /// 蒙皮实例跳过——它们的位移由 GPU 关节矩阵负责。
+    pub fn apply_node_animation(&mut self, node_worlds: &[Mat4]) {
+        if self.node_instances.is_empty() {
+            return;
+        }
+        for instance in &self.node_instances {
+            if instance.skinned {
+                continue;
+            }
+            let Some(world) = node_worlds.get(instance.node as usize).copied() else {
+                continue;
+            };
+            let inverse_bind = instance.bind_world.inverse();
+            if !inverse_bind.is_finite() {
+                continue;
+            }
+            let delta = world * inverse_bind;
+            let normal_delta = {
+                let linear = Mat3::from_mat4(delta);
+                let inverse = linear.inverse();
+                if inverse.is_finite() {
+                    inverse.transpose()
+                } else {
+                    Mat3::IDENTITY
+                }
+            };
+            let end = (instance.vertex_start + instance.vertex_count).min(self.vertices.len());
+            for vertex in &mut self.vertices[instance.vertex_start..end] {
+                let position = delta.transform_point3(Vec3::from_array(vertex.pos));
+                let normal = normal_delta * Vec3::from_array(vertex.normal);
+                vertex.pos = position.to_array();
+                if normal.length_squared() > 1e-12 {
+                    vertex.normal = normal.normalize().to_array();
+                }
+            }
+        }
+    }
+}
+
+/// 把 `KHR_node_visibility` 展开成逐节点有效可见性：父节点不可见时整棵子树继承。
+pub fn resolve_node_visibility(doc: &AirDoc) -> Vec<bool> {
+    let mut visible = vec![true; doc.nodes.len()];
+    for entry in &doc.node_visibility {
+        if let Some(slot) = visible.get_mut(entry.node as usize) {
+            *slot = entry.visible;
+        }
+    }
+    // 沿父链向上看：任何一级显式 false 都让本节点不可见。环状父链用步数上限兜底，
+    // 不让畸形文件把这里变成死循环。
+    for index in 0..visible.len() {
+        let mut parent = doc.nodes[index].parent;
+        let mut steps = 0usize;
+        while let Some(node) = parent {
+            if !visible.get(node as usize).copied().unwrap_or(true) {
+                visible[index] = false;
+                break;
+            }
+            parent = doc.nodes.get(node as usize).and_then(|node| node.parent);
+            steps += 1;
+            if steps > doc.nodes.len() {
+                break;
+            }
+        }
+    }
+    visible
+}
+
 /// 一个 skin 在骨架视图里的样子：关节节点 + 逆绑定矩阵 + 全局槽位起点。
 struct RigSkin {
     /// 关节的**节点下标**，顺序与矩阵槽位一一对应。
@@ -547,6 +889,284 @@ struct RigSkin {
     inverse_bind: Vec<Mat4>,
     /// 该 skin 的第一根骨头在全局矩阵表里的槽位。
     offset: u32,
+}
+
+/// 把三个动画数组按名字合并成一条播放列表。
+///
+/// 同一个 glTF 动画可能只有 TRS、只有 morph、只有 pointer，也可能三者兼有；
+/// 导入器按数组分别保存，这里按名字（忽略大小写）配对。重名动画按「还没占用该
+/// 槽位的第一条」配对，避免把两条独立动画硬塞进一条。
+fn build_clips(doc: &AirDoc) -> Vec<RigClip> {
+    let mut clips: Vec<RigClip> = doc
+        .animations
+        .iter()
+        .enumerate()
+        .map(|(index, animation)| RigClip {
+            name: animation.name.clone(),
+            duration: animation.effective_duration(),
+            trs: Some(index),
+            morph: None,
+            pointer: None,
+        })
+        .collect();
+    let find_or_add = |clips: &mut Vec<RigClip>, name: &str| -> usize {
+        if let Some(index) = clips.iter().position(|clip| {
+            clip.name.eq_ignore_ascii_case(name) && clip.morph.is_none()
+        }) {
+            return index;
+        }
+        if let Some(index) = clips
+            .iter()
+            .position(|clip| clip.name.eq_ignore_ascii_case(name))
+        {
+            return index;
+        }
+        clips.push(RigClip {
+            name: name.to_string(),
+            duration: 0.0,
+            trs: None,
+            morph: None,
+            pointer: None,
+        });
+        clips.len() - 1
+    };
+    for (index, animation) in doc.morph_animations.iter().enumerate() {
+        let at = find_or_add(&mut clips, &animation.name);
+        clips[at].morph = Some(index);
+        clips[at].duration = clips[at].duration.max(morph_duration(animation));
+    }
+    for (index, animation) in doc.pointer_animations.iter().enumerate() {
+        let at = find_or_add(&mut clips, &animation.name);
+        clips[at].pointer = Some(index);
+        clips[at].duration = clips[at].duration.max(pointer_duration(animation));
+    }
+    clips
+}
+
+fn morph_duration(animation: &AirMorphAnimation) -> f32 {
+    animation
+        .tracks
+        .iter()
+        .filter_map(|track| track.times.last().copied())
+        .fold(animation.duration.max(0.0), f32::max)
+}
+
+fn pointer_duration(animation: &AirPointerAnimation) -> f32 {
+    animation
+        .tracks
+        .iter()
+        .filter_map(|track| track.times.last().copied())
+        .fold(animation.duration.max(0.0), f32::max)
+}
+
+fn initial_own_visibility(doc: &AirDoc) -> Vec<bool> {
+    let mut visible = vec![true; doc.nodes.len()];
+    for entry in &doc.node_visibility {
+        if let Some(slot) = visible.get_mut(entry.node as usize) {
+            *slot = entry.visible;
+        }
+    }
+    visible
+}
+
+/// 把 own 可见性按父链展开成有效可见性。父链可能成环，用步数上限兜底。
+fn resolve_parent_visibility_ref(doc: &[AirNode], visible: &mut [bool]) {
+    for index in 0..visible.len() {
+        let mut parent = doc.get(index).and_then(|node| node.parent);
+        let mut steps = 0usize;
+        while let Some(node) = parent {
+            if !visible.get(node as usize).copied().unwrap_or(true) {
+                visible[index] = false;
+                break;
+            }
+            parent = doc.get(node as usize).and_then(|node| node.parent);
+            steps += 1;
+            if steps > doc.len() {
+                break;
+            }
+        }
+    }
+}
+
+fn apply_morph_tracks(
+    animation: &AirMorphAnimation,
+    time: f32,
+    slots: &HashMap<(u32, u32), usize>,
+    weights: &mut [f32],
+) {
+    for track in &animation.tracks {
+        let Some(flat) = slots.get(&(track.mesh, track.target)) else {
+            continue;
+        };
+        if let Some(value) = sample_scalar(&track.times, &track.weights, &track.interpolation, time)
+        {
+            if let Some(slot) = weights.get_mut(*flat) {
+                *slot = value;
+            }
+        }
+    }
+}
+
+fn apply_pointer_tracks(
+    animation: &AirPointerAnimation,
+    time: f32,
+    materials: &mut [MaterialState],
+    own_visible: &mut [bool],
+) {
+    for track in &animation.tracks {
+        let Some(value) = sample_components(
+            &track.times,
+            &track.values,
+            &track.interpolation,
+            time,
+        ) else {
+            continue;
+        };
+        apply_pointer(&track.pointer, value, materials, own_visible);
+    }
+}
+
+fn sample_scalar(times: &[f32], values: &[f32], interpolation: &str, time: f32) -> Option<f32> {
+    let count = times.len().min(values.len());
+    if count == 0 {
+        return None;
+    }
+    if count == 1 || time <= times[0] {
+        return Some(values[0]);
+    }
+    if time >= times[count - 1] {
+        return Some(values[count - 1]);
+    }
+    let left = times[..count]
+        .partition_point(|value| *value <= time)
+        .saturating_sub(1)
+        .min(count - 2);
+    let (t0, t1) = (times[left], times[left + 1]);
+    if interpolation == crate::air::INTERPOLATION_STEP || !(t1 > t0) {
+        return Some(values[left]);
+    }
+    let alpha = ((time - t0) / (t1 - t0)).clamp(0.0, 1.0);
+    Some(values[left] + (values[left + 1] - values[left]) * alpha)
+}
+
+fn sample_components(
+    times: &[f32],
+    values: &[[f32; 4]],
+    interpolation: &str,
+    time: f32,
+) -> Option<[f32; 4]> {
+    let count = times.len().min(values.len());
+    if count == 0 {
+        return None;
+    }
+    if count == 1 || time <= times[0] {
+        return Some(values[0]);
+    }
+    if time >= times[count - 1] {
+        return Some(values[count - 1]);
+    }
+    let left = times[..count]
+        .partition_point(|value| *value <= time)
+        .saturating_sub(1)
+        .min(count - 2);
+    let (t0, t1) = (times[left], times[left + 1]);
+    if interpolation == crate::air::INTERPOLATION_STEP || !(t1 > t0) {
+        return Some(values[left]);
+    }
+    let alpha = ((time - t0) / (t1 - t0)).clamp(0.0, 1.0);
+    let (v0, v1) = (values[left], values[left + 1]);
+    let mut out = [0.0f32; 4];
+    for index in 0..4 {
+        out[index] = v0[index] + (v1[index] - v0[index]) * alpha;
+    }
+    Some(out)
+}
+
+/// 解析并应用一条 `KHR_animation_pointer`。
+///
+/// 只处理视口真正消费得了的目标：节点可见性、材质基色/自发光、五个内置贴图槽位的
+/// `KHR_texture_transform`。扩展材质的指针（clearcoat / sheen / ...）原样保留在
+/// AIR 里，但视口没有对应采样器，忽略而不是报错。
+fn apply_pointer(
+    pointer: &str,
+    value: [f32; 4],
+    materials: &mut [MaterialState],
+    own_visible: &mut [bool],
+) {
+    if let Some(rest) = pointer.strip_prefix("/nodes/") {
+        let Some((node, tail)) = rest.split_once('/') else {
+            return;
+        };
+        if tail == "extensions/KHR_node_visibility/visible" {
+            if let Ok(index) = node.parse::<usize>() {
+                if let Some(slot) = own_visible.get_mut(index) {
+                    *slot = value[0] > 0.5;
+                }
+            }
+        }
+        return;
+    }
+    let Some(rest) = pointer.strip_prefix("/materials/") else {
+        return;
+    };
+    let Some((material, tail)) = rest.split_once('/') else {
+        return;
+    };
+    let Ok(material) = material.parse::<usize>() else {
+        return;
+    };
+    let Some(state) = materials.get_mut(material) else {
+        return;
+    };
+    if tail == "pbrMetallicRoughness/baseColorFactor" {
+        state.base_color = [
+            value[0].clamp(0.0, 1.0),
+            value[1].clamp(0.0, 1.0),
+            value[2].clamp(0.0, 1.0),
+            if value[3] > 0.0 { value[3].clamp(0.0, 1.0) } else { 1.0 },
+        ];
+        return;
+    }
+    if tail == "emissiveFactor" {
+        state.emissive = [value[0].max(0.0), value[1].max(0.0), value[2].max(0.0)];
+        return;
+    }
+    let Some(slot) = pointer_uv_slot(pointer) else {
+        return;
+    };
+    let transform = &mut state.uv[slot];
+    if tail.ends_with("/offset") {
+        transform.offset = [value[0], value[1]];
+        transform.valid = true;
+    } else if tail.ends_with("/scale") {
+        transform.scale = [value[0], value[1]];
+        transform.valid = true;
+    } else if tail.ends_with("/rotation") {
+        transform.rotation = value[0];
+        transform.valid = true;
+    }
+}
+
+fn pointer_uv_slot(tail: &str) -> Option<usize> {
+    if tail.contains("/pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/") {
+        Some(UV_BASE_COLOR)
+    } else if tail.contains("/normalTexture/extensions/KHR_texture_transform/") {
+        Some(UV_NORMAL)
+    } else if tail
+        .contains("/pbrMetallicRoughness/metallicRoughnessTexture/extensions/KHR_texture_transform/")
+    {
+        Some(UV_METALLIC_ROUGHNESS)
+    } else if tail.contains("/occlusionTexture/extensions/KHR_texture_transform/") {
+        Some(UV_OCCLUSION)
+    } else if tail.contains("/emissiveTexture/extensions/KHR_texture_transform/") {
+        Some(UV_EMISSIVE)
+    } else if tail
+        .contains("/extensions/KHR_materials_volume/thicknessTexture/extensions/KHR_texture_transform/")
+    {
+        Some(UV_THICKNESS)
+    } else {
+        None
+    }
 }
 
 /// 可播放的骨架：绑定姿态快照 + 动画轨道 + 逆绑定矩阵。
@@ -561,21 +1181,56 @@ pub struct Rig {
     /// 世界矩阵缓存，逐帧清空。`None` = 本帧没算过。
     cache: Vec<Option<Mat4>>,
     animations: Vec<AirAnimation>,
+    morph_animations: Vec<AirMorphAnimation>,
+    pointer_animations: Vec<AirPointerAnimation>,
+    /// 合并后的动画列表：一条 glTF 动画可能同时有 TRS / morph / pointer 轨道。
+    clips: Vec<RigClip>,
     skins: Vec<RigSkin>,
     /// 平铺的 `jointWorld × inverseBindMatrix`，直接喂给 GPU 的 storage buffer。
     joint_matrices: Vec<[f32; 16]>,
     /// 每根关节的世界位置（骨骼线框的端点）。
     joint_points: Vec<Vec3>,
+    /// 逐节点世界矩阵：非蒙皮网格的节点动画按它搬顶点。
+    node_worlds: Vec<Mat4>,
     /// 骨骼父子对，元素是矩阵槽位。父不在同一 skin 里时不出线——跨 skin 连
     /// 一根线在画面上就是「凭空多出一根棍子」。
     bone_lines: Vec<[u16; 2]>,
+    /// `(mesh, target)` → 平铺权重下标。
+    morph_slots: HashMap<(u32, u32), usize>,
+    morph_defaults: Vec<f32>,
+    morph_weights: Vec<f32>,
+    /// 节点自身的可见性（不含父链继承）与展开后的有效可见性。
+    initial_own_visible: Vec<bool>,
+    own_visible: Vec<bool>,
+    node_visible: Vec<bool>,
+    /// 材质的原始状态（每帧复位）与当前状态（指针动画改写）。
+    material_base: Vec<MaterialState>,
+    material_states: Vec<MaterialState>,
+}
+
+/// 合并后的一条动画。TRS / morph / pointer 三个数组分开存，用名字配对：
+/// 同一个 glTF 动画可能只出现在其中一个数组里，也可能三个都有。
+struct RigClip {
+    name: String,
+    duration: f32,
+    trs: Option<usize>,
+    morph: Option<usize>,
+    pointer: Option<usize>,
 }
 
 impl Rig {
     fn new(doc: &AirDoc, skin_offsets: &[u32], bind: &[[f32; 16]]) -> Option<Self> {
         // 只有骨骼没有动画也要留：骨骼线框是「这个资产到底有没有绑对」的
         // 第一眼判据；只有动画没有骨骼（纯节点动画）同样要留，时间轴得能播。
-        if doc.skins.is_empty() && doc.animations.is_empty() {
+        // morph / pointer / 可见性即使没有 TRS 动画也要有播放器：否则
+        // AnimatedMorphCube、CubeVisibility 这类资产连时间轴都不出现。
+        if doc.skins.is_empty()
+            && doc.animations.is_empty()
+            && doc.morph_animations.is_empty()
+            && doc.pointer_animations.is_empty()
+            && doc.morph_sets.is_empty()
+            && doc.node_visibility.is_empty()
+        {
             return None;
         }
         let mut skins = Vec::with_capacity(doc.skins.len());
@@ -617,15 +1272,57 @@ impl Rig {
                 offset,
             });
         }
+        let mut morph_slots: HashMap<(u32, u32), usize> = HashMap::new();
+        let mut morph_defaults: Vec<f32> = Vec::new();
+        for set in &doc.morph_sets {
+            for target in 0..set.targets.len() {
+                let flat = morph_defaults.len();
+                morph_defaults.push(set.default_weights.get(target).copied().unwrap_or(0.0));
+                morph_slots.insert((set.mesh, target as u32), flat);
+            }
+        }
+
+        // 材质初始状态：基色 / 自发光 / 静态 UV 变换。指针动画每帧从这里复位。
+        let mut material_base = vec![MaterialState::default(); doc.materials.len()];
+        for (index, material) in doc.materials.iter().enumerate() {
+            material_base[index].base_color = material.base_color;
+            material_base[index].emissive = material.emissive_factor;
+        }
+        for transform in &doc.texture_transforms {
+            let Some(state) = material_base.get_mut(transform.material as usize) else {
+                continue;
+            };
+            if let Some(slot) = uv_slot(&transform.slot) {
+                state.uv[slot] = UvTransform::from_air(transform);
+            }
+        }
+
+        let own_visible = initial_own_visibility(doc);
+        let mut node_visible = own_visible.clone();
+        resolve_parent_visibility_ref(&doc.nodes, &mut node_visible);
+        let clips = build_clips(doc);
+
         let mut rig = Self {
             bind_nodes: doc.nodes.clone(),
             nodes: doc.nodes.clone(),
             cache: vec![None; doc.nodes.len()],
             animations: doc.animations.clone(),
+            morph_animations: doc.morph_animations.clone(),
+            pointer_animations: doc.pointer_animations.clone(),
+            clips,
             skins,
             joint_matrices: bind.to_vec(),
             joint_points: Vec::new(),
+            node_worlds: vec![Mat4::IDENTITY; doc.nodes.len()],
             bone_lines,
+            morph_slots,
+            morph_defaults: morph_defaults.clone(),
+            morph_weights: morph_defaults,
+            initial_own_visible: own_visible.clone(),
+            own_visible,
+            node_visible,
+            material_base: material_base.clone(),
+            material_states: material_base,
         };
         // 先摆一次绑定姿态：把 `joint_points` 填上，也让「不播动画」时矩阵表与
         // `Scene::joint_matrices` 完全一致（同一份输入、同一套算式）。
@@ -643,20 +1340,56 @@ impl Rig {
                 bind_nodes,
                 nodes,
                 animations,
+                morph_animations,
+                pointer_animations,
+                clips,
+                morph_slots,
+                morph_defaults,
+                morph_weights,
+                initial_own_visible,
+                own_visible,
+                material_base,
+                material_states,
                 ..
             } = self;
             nodes.clone_from(bind_nodes);
-            match animation.and_then(|index| animations.get(index)) {
-                Some(anim) => anim.apply_at(time, nodes),
-                None => 0,
+            morph_weights.clone_from(morph_defaults);
+            own_visible.clone_from(initial_own_visible);
+            material_states.clone_from(material_base);
+            let mut written = 0usize;
+            if let Some(clip) = animation.and_then(|index| clips.get(index)) {
+                if let Some(index) = clip.trs {
+                    written = animations[index].apply_at(time, nodes);
+                }
+                if let Some(index) = clip.morph {
+                    apply_morph_tracks(
+                        &morph_animations[index],
+                        time,
+                        morph_slots,
+                        morph_weights,
+                    );
+                }
+                if let Some(index) = clip.pointer {
+                    apply_pointer_tracks(
+                        &pointer_animations[index],
+                        time,
+                        material_states,
+                        own_visible,
+                    );
+                }
             }
+            written
         };
+        // 可见性按父链展开；指针动画只改了 own，继承关系在这里统一算。
+        self.node_visible.clone_from(&self.own_visible);
+        resolve_parent_visibility_ref(&self.bind_nodes, &mut self.node_visible);
         let Self {
             nodes,
             cache,
             skins,
             joint_matrices,
             joint_points,
+            node_worlds,
             ..
         } = self;
         for slot in cache.iter_mut() {
@@ -683,7 +1416,18 @@ impl Rig {
                 }
             }
         }
+        // 非蒙皮节点动画要用全量世界矩阵；顺手把所有节点的缓存填满，
+        // 视图查询与关节查询共用同一套 `node_world` 口径。
+        node_worlds.clear();
+        node_worlds.resize(nodes.len(), Mat4::IDENTITY);
+        for index in 0..nodes.len() {
+            node_worlds[index] = node_world(nodes, index, cache, 0);
+        }
         written
+    }
+
+    pub fn node_worlds(&self) -> &[Mat4] {
+        &self.node_worlds
     }
 
     pub fn joint_matrices(&self) -> &[[f32; 16]] {
@@ -699,38 +1443,47 @@ impl Rig {
     }
 
     pub fn animation_count(&self) -> usize {
-        self.animations.len()
+        self.clips.len()
     }
 
     pub fn animation_name(&self, index: usize) -> Option<&str> {
-        self.animations.get(index).map(|anim| anim.name.as_str())
+        self.clips.get(index).map(|clip| clip.name.as_str())
     }
 
-    /// 动画时长（`effective_duration`：导入器没填 `duration` 时用轨道末端兜底）。
+    /// 动画时长：三个数据源里最长的轨道末端。
     pub fn duration(&self, index: usize) -> f32 {
-        self.animations
-            .get(index)
-            .map(AirAnimation::effective_duration)
-            .unwrap_or(0.0)
+        self.clips.get(index).map(|clip| clip.duration).unwrap_or(0.0)
     }
 
     /// 选一条动画：指定名字优先（忽略大小写，兼容 `Take 001` / `take 001`），
     /// 名字对不上或没指定时退回第一条。`None` 表示这个资产根本没有动画。
     pub fn pick_animation(&self, hint: Option<&str>) -> Option<usize> {
-        if self.animations.is_empty() {
+        if self.clips.is_empty() {
             return None;
         }
         let hint = hint.map(str::trim).filter(|hint| !hint.is_empty());
         if let Some(hint) = hint {
             if let Some(index) = self
-                .animations
+                .clips
                 .iter()
-                .position(|anim| anim.name.eq_ignore_ascii_case(hint))
+                .position(|clip| clip.name.eq_ignore_ascii_case(hint))
             {
                 return Some(index);
             }
         }
         Some(0)
+    }
+
+    pub fn morph_weights(&self) -> &[f32] {
+        &self.morph_weights
+    }
+
+    pub fn node_visible(&self) -> &[bool] {
+        &self.node_visible
+    }
+
+    pub fn material_states(&self) -> &[MaterialState] {
+        &self.material_states
     }
 
     /// 名字提示是否真的命中了（没命中时调用方该提示一句，而不是假装播的是你要的）。
@@ -745,26 +1498,22 @@ impl Rig {
     /// 日志用的一句话概览：`3 条动画（Idle 2.5s / Run 1.2s / …）`。
     pub fn animation_summary(&self) -> String {
         let mut parts: Vec<String> = self
-            .animations
+            .clips
             .iter()
             .take(6)
-            .map(|anim| {
-                let name = if anim.name.is_empty() {
+            .map(|clip| {
+                let name = if clip.name.is_empty() {
                     "(未命名)"
                 } else {
-                    anim.name.as_str()
+                    clip.name.as_str()
                 };
-                format!("{name} {:.2}s", anim.effective_duration())
+                format!("{name} {:.2}s", clip.duration)
             })
             .collect();
-        if self.animations.len() > parts.len() {
-            parts.push(format!("…共 {} 条", self.animations.len()));
+        if self.clips.len() > parts.len() {
+            parts.push(format!("…共 {} 条", self.clips.len()));
         }
-        format!(
-            "{} 条动画（{}）",
-            self.animations.len(),
-            parts.join(" / ")
-        )
+        format!("{} 条动画（{}）", self.clips.len(), parts.join(" / "))
     }
 }
 
@@ -818,6 +1567,11 @@ fn material_of(
     let roughness_texture = load(material.roughness_texture);
     let occlusion = load(material.occlusion_texture);
     let emissive_texture = load(material.emissive_texture);
+    let extension = doc
+        .material_extensions
+        .iter()
+        .find(|extension| extension.material == index);
+    let thickness_texture = load(extension.and_then(|extension| extension.thickness_texture));
 
     // 强度与系数一律收口到合法区间：坏数据不该让整块面变黑或爆白。
     let scale = |value: f32| {
@@ -842,6 +1596,16 @@ fn material_of(
         }
     });
 
+    let mut uv = [UvTransform::default(); UV_SLOT_COUNT];
+    for transform in &doc.texture_transforms {
+        if transform.material != index {
+            continue;
+        }
+        if let Some(slot) = uv_slot(&transform.slot) {
+            uv[slot] = UvTransform::from_air(transform);
+        }
+    }
+
     Material {
         key: index as usize,
         name: material.name.clone(),
@@ -858,6 +1622,14 @@ fn material_of(
         emissive,
         metallic: factor(material.metallic, 0.0),
         roughness: factor(material.roughness, 0.85),
+        transmission: extension
+            .map(|extension| extension.transmission.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        thickness: extension
+            .map(|extension| extension.thickness.max(0.0))
+            .unwrap_or(0.0),
+        thickness_texture,
+        uv,
     }
 }
 
@@ -1112,8 +1884,14 @@ pub fn reference_grid() -> Scene {
     push([-span, 0.0, 0.0], [span, 0.0, 0.0], AXIS_X);
     push([0.0, 0.0, -span], [0.0, 0.0, span], AXIS_Z);
 
+    let base_vertices = vertices.clone();
     Scene {
         vertices,
+        base_vertices,
+        morph_sets: Vec::new(),
+        morph_instances: Vec::new(),
+        node_instances: Vec::new(),
+        node_visible: Vec::new(),
         indices: Vec::new(),
         parts: Vec::new(),
         mesh_bounds: Vec::new(),
@@ -1708,6 +2486,7 @@ mod tests {
                 interpolation: "linear".to_string(),
                 times: vec![0.0, 1.0],
                 values: vec![[0.0, 0.0, 0.0, 0.0], [4.0, 0.0, 0.0, 0.0]],
+                ..Default::default()
             }],
         });
         doc
@@ -1782,5 +2561,73 @@ mod tests {
         assert_eq!(advance_playhead(0.3, 0.016, f32::NAN, true), (0.0, false));
         // 负 `dt`（时间回拨）不推进，也不许把播放头拉成负数。
         assert_eq!(advance_playhead(0.2, -1.0, 1.0, true), (0.2, true));
+    }
+
+    #[test]
+    fn pointer_updates_visibility_and_uv_transform() {
+        let mut materials = vec![MaterialState::default()];
+        let mut visible = vec![true, true];
+        apply_pointer(
+            "/nodes/1/extensions/KHR_node_visibility/visible",
+            [0.0, 0.0, 0.0, 0.0],
+            &mut materials,
+            &mut visible,
+        );
+        assert!(!visible[1]);
+
+        apply_pointer(
+            "/materials/0/pbrMetallicRoughness/baseColorTexture/extensions/KHR_texture_transform/offset",
+            [0.25, 0.5, 0.0, 0.0],
+            &mut materials,
+            &mut visible,
+        );
+        assert_eq!(materials[0].uv[UV_BASE_COLOR].offset, [0.25, 0.5]);
+        assert!(materials[0].uv[UV_BASE_COLOR].valid);
+
+        apply_pointer(
+            "/materials/0/pbrMetallicRoughness/baseColorFactor",
+            [0.1, 0.2, 0.3, 0.4],
+            &mut materials,
+            &mut visible,
+        );
+        assert_eq!(materials[0].base_color, [0.1, 0.2, 0.3, 0.4]);
+
+        // 扩展材质（clearcoat 等）的 pointer 视口没有采样器，必须安静忽略。
+        let before = materials[0].uv;
+        apply_pointer(
+            "/materials/0/extensions/KHR_materials_clearcoat/clearcoatTexture/extensions/KHR_texture_transform/scale",
+            [2.0, 2.0, 0.0, 0.0],
+            &mut materials,
+            &mut visible,
+        );
+        assert_eq!(materials[0].uv, before);
+    }
+
+    #[test]
+    fn parent_hidden_hides_descendant_visibility() {
+        let mut doc = AirDoc::new("glb", "vis.glb");
+        doc.nodes = vec![
+            AirNode {
+                index: 0,
+                name: "root".to_string(),
+                path: "root".to_string(),
+                parent: None,
+                ..Default::default()
+            },
+            AirNode {
+                index: 1,
+                name: "child".to_string(),
+                path: "root/child".to_string(),
+                parent: Some(0),
+                ..Default::default()
+            },
+        ];
+        doc.node_visibility = vec![crate::air::AirNodeVisibility {
+            node: 0,
+            visible: false,
+        }];
+        let visible = resolve_node_visibility(&doc);
+        assert!(!visible[0]);
+        assert!(!visible[1], "父节点隐藏时子节点必须继承隐藏");
     }
 }

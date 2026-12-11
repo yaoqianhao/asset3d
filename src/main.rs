@@ -89,6 +89,16 @@ enum Mode {
     /// `--bake-hair <source> [--out <file>]`：给资产里的动作烘焙头发次级运动与碰撞，
     /// 输出 `.air.bin`（无 GUI，批量处理用）。
     BakeHair { source: String, out: Option<String> },
+    /// `--export-air <source> [--out-dir <dir>] [--stem <name>] [--format bin|json|both]`：
+    /// 无宿主、无 GUI 的批量导出。`export_asset` 工具本来就要经宿主读写盘，做
+    /// 回归验证时（几百个资产逐个导入 → 导出 → 回读）套一层宿主反而成了噪声源；
+    /// 这里直接调用与工具完全相同的 `export_core`，产物逐比特一致。
+    ExportAir {
+        source: String,
+        out_dir: Option<String>,
+        stem: Option<String>,
+        format: String,
+    },
 }
 
 /// 参数互斥 / 缺值：退出码 2（与 `getopt` 系工具的约定一致，脚本里判得出来）。
@@ -101,7 +111,7 @@ fn main() {
     let mode = match parse_mode(&argv) {
         Ok(mode) => mode,
         Err(message) => {
-            eprintln!("asset3d: {message}\n\n用法：\n  asset3d                         # 宿主会话（stdin/stdout NDJSON）\n  asset3d --manifest              # 打印 plugin.json\n  asset3d --standalone <工作区> [--path <资产>]   # 离线渲染视图描述树");
+            eprintln!("asset3d: {message}\n\n用法：\n  asset3d                         # 宿主会话（stdin/stdout NDJSON）\n  asset3d --manifest              # 打印 plugin.json\n  asset3d --standalone <工作区> [--path <资产>]   # 离线渲染视图描述树\n  asset3d --air-json <资产> [--out <文件>]        # 导入并写 AIR v2 JSON\n  asset3d --export-air <资产> [--out-dir <目录>] [--stem <名字>] [--format bin|json|both]  # 批量导出 AIR");
             std::process::exit(EXIT_USAGE);
         }
     };
@@ -125,6 +135,19 @@ fn main() {
         Mode::BakeHair { source, out } => {
             std::process::exit(run_bake_hair(&source, out.as_deref()));
         }
+        Mode::ExportAir {
+            source,
+            out_dir,
+            stem,
+            format,
+        } => {
+            std::process::exit(run_export_air(
+                &source,
+                out_dir.as_deref(),
+                stem.as_deref(),
+                &format,
+            ));
+        }
         Mode::Session => {
             let host = Arc::new(Host::new());
             let wire = host.wire();
@@ -145,7 +168,11 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
     let mut asset: Option<String> = None;
     let mut air_json: Option<String> = None;
     let mut bake_hair: Option<String> = None;
+    let mut export_air: Option<String> = None;
     let mut out: Option<String> = None;
+    let mut out_dir: Option<String> = None;
+    let mut stem: Option<String> = None;
+    let mut format: Option<String> = None;
     let mut pipe = false;
     let mut index = 0;
     while index < argv.len() {
@@ -192,12 +219,48 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
                 air_json = Some(value);
                 index += 2;
             }
+            "--export-air" => {
+                let value = argv
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .cloned()
+                    .ok_or_else(|| "--export-air 需要一个资产路径".to_string())?;
+                export_air = Some(value);
+                index += 2;
+            }
             "--out" => {
                 let value = argv
                     .get(index + 1)
                     .cloned()
                     .ok_or_else(|| "--out 需要一个输出路径".to_string())?;
                 out = Some(value);
+                index += 2;
+            }
+            "--out-dir" => {
+                let value = argv
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .cloned()
+                    .ok_or_else(|| "--out-dir 需要一个目录".to_string())?;
+                out_dir = Some(value);
+                index += 2;
+            }
+            "--stem" => {
+                let value = argv
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .cloned()
+                    .ok_or_else(|| "--stem 需要一个文件名".to_string())?;
+                stem = Some(value);
+                index += 2;
+            }
+            "--format" => {
+                let value = argv
+                    .get(index + 1)
+                    .filter(|next| !next.starts_with("--"))
+                    .cloned()
+                    .ok_or_else(|| "--format 需要 bin / json / both".to_string())?;
+                format = Some(value);
                 index += 2;
             }
             "--path" => {
@@ -220,6 +283,30 @@ fn parse_mode(argv: &[String]) -> Result<Mode, String> {
         }
     }
 
+    if let Some(source) = export_air {
+        if manifest || standalone.is_some() || pipe || air_json.is_some() || bake_hair.is_some() {
+            return Err(
+                "--export-air 不能与 --manifest / --standalone / --pipe / --air-json / --bake-hair 同时使用"
+                    .to_string(),
+            );
+        }
+        if out.is_some() {
+            return Err("--out 只在 --air-json 下有意义；--export-air 请用 --out-dir".to_string());
+        }
+        let format = format.unwrap_or_else(|| "both".to_string());
+        if !matches!(format.as_str(), "bin" | "json" | "both") {
+            return Err(format!("--format 只能是 bin / json / both，收到 `{format}`"));
+        }
+        return Ok(Mode::ExportAir {
+            source,
+            out_dir,
+            stem,
+            format,
+        });
+    }
+    if out_dir.is_some() || stem.is_some() || format.is_some() {
+        return Err("--out-dir / --stem / --format 只在 --export-air 下有意义".to_string());
+    }
     if let Some(source) = bake_hair {
         if manifest || standalone.is_some() || pipe || air_json.is_some() {
             return Err(
@@ -331,6 +418,111 @@ fn run_air_json(source: &str, out: Option<&str>) -> i32 {
         );
     } else {
         println!("{text}");
+    }
+    0
+}
+
+/// `--export-air`：无宿主批量导出。
+///
+/// 与 `export_asset` 工具走同一条 `export_core::export_air` 链：导入 → 阻断级
+/// 问题检查 → 编码 → 回读自检 → 写盘。这里只负责算目标路径并把结果打成一行
+/// JSON，方便批处理脚本逐条收集；解析/编码逻辑一份都不复制。
+fn run_export_air(source: &str, out_dir: Option<&str>, stem: Option<&str>, format: &str) -> i32 {
+    let path = std::path::Path::new(source);
+    if !path.is_file() {
+        eprintln!("asset3d: 资产不存在或不是文件：{source}");
+        return EXIT_BAD_PATH;
+    }
+    let doc = match crate::export_core::import_doc(path) {
+        Ok(doc) => doc,
+        Err(err) => {
+            eprintln!("asset3d: 导入 `{source}` 失败：{err}");
+            return 1;
+        }
+    };
+    let stem = stem
+        .map(str::to_string)
+        .or_else(|| {
+            path.file_stem()
+                .and_then(|value| value.to_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "asset".to_string());
+    let dir = out_dir
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| path.parent().map(std::path::Path::to_path_buf).unwrap_or_default());
+    if let Err(err) = std::fs::create_dir_all(&dir) {
+        eprintln!("asset3d: 创建输出目录 `{}` 失败：{err}", dir.display());
+        return 1;
+    }
+    let want_bin = format == "bin" || format == "both";
+    let want_json = format == "json" || format == "both";
+    let out_bin = want_bin.then(|| dir.join(format!("{stem}.air.bin")));
+    let out_json = want_json.then(|| dir.join(format!("{stem}.air.json")));
+    let exported = match crate::export_core::export_doc(
+        &doc,
+        format,
+        out_bin.as_deref(),
+        out_json.as_deref(),
+    ) {
+        Ok(exported) => exported,
+        Err(err) => {
+            eprintln!("asset3d: 导出 `{source}` 失败：{err}");
+            return 1;
+        }
+    };
+    let triangles: u64 = doc
+        .meshes
+        .iter()
+        .map(|mesh| u64::from(mesh.source_triangle_count))
+        .sum();
+    let report = serde_json::json!({
+        "ok": true,
+        "source": path.to_string_lossy().replace('\\', "/"),
+        "stem": stem,
+        "format": format,
+        "meshes": doc.meshes.len(),
+        "materials": doc.materials.len(),
+        "textures": doc.textures.len(),
+        "nodes": doc.nodes.len(),
+        "skins": doc.skins.len(),
+        "animations": doc.animations.len(),
+        "morph_animations": doc.morph_animations.len(),
+        "pointer_animations": doc.pointer_animations.len(),
+        "transmission_materials": doc.material_extensions.len(),
+        "animation_names": doc
+            .animations
+            .iter()
+            .map(|animation| animation.name.clone())
+            .chain(
+                doc.morph_animations
+                    .iter()
+                    .map(|animation| animation.name.clone())
+            )
+            .chain(
+                doc.pointer_animations
+                    .iter()
+                    .map(|animation| animation.name.clone())
+            )
+            .collect::<Vec<_>>(),
+        "triangles": triangles,
+        "issues": doc.issues.len(),
+        "errors": doc.errors.len(),
+        "files": exported
+            .paths
+            .iter()
+            .map(|(path, bytes)| serde_json::json!({
+                "path": path.to_string_lossy().replace('\\', "/"),
+                "bytes": bytes,
+            }))
+            .collect::<Vec<_>>(),
+    });
+    match serde_json::to_string(&report) {
+        Ok(text) => println!("{text}"),
+        Err(err) => {
+            eprintln!("asset3d: 生成结果 JSON 失败：{err}");
+            return 1;
+        }
     }
     0
 }

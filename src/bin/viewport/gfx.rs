@@ -21,7 +21,9 @@ use winit::dpi::PhysicalSize;
 use winit::window::Window;
 
 use super::camera::Orbit;
-use super::scene::{reference_grid, Scene, TexImage, Vertex};
+use super::scene::{
+    reference_grid, MaterialState, Scene, TexImage, UvTransform, Vertex, UV_SLOT_COUNT,
+};
 
 /// 视口底色：深蓝灰（sRGB）。比纯黑更容易看出「是视口，不是窗口没画」。
 const CLEAR: wgpu::Color = wgpu::Color {
@@ -87,11 +89,31 @@ struct MaterialUniform {
     params: [f32; 4],
     /// x = 有基色贴图，y = 有法线贴图，z = 有打包 ORM，w = 有独立金属度贴图。
     flags: [f32; 4],
-    /// x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w 未用。
+    /// x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w = 有厚度贴图。
     flags2: [f32; 4],
+    /// x = transmissionFactor，y = volume thicknessFactor，zw 未用。
+    volume: [f32; 4],
+    /// 每个贴图槽位 2 个 vec4：`[offset.xy, 0, 0]` 与 `[scale.xy, rotation, 0]`。
+    /// 8 个槽位 × 2 = 16 个 vec4；顺序与 `scene::UV_*` 常量一致。
+    uv: [[f32; 4]; 16],
 }
 
-/// 参考地板的顶点：位置 + 顶点色。与模型顶点分开布局——网格线不需要 UV，
+/// 把 7 个槽位的 UV 变换压成 uniform 里的 14 个 vec4。
+fn uv_uniform(uv: &[UvTransform; UV_SLOT_COUNT]) -> [[f32; 4]; 16] {
+    let mut out = [[0.0f32; 4]; 16];
+    for (slot, transform) in uv.iter().enumerate() {
+        out[slot * 2] = [transform.offset[0], transform.offset[1], 0.0, 0.0];
+        out[slot * 2 + 1] = [
+            transform.scale[0],
+            transform.scale[1],
+            transform.rotation,
+            0.0,
+        ];
+    }
+    out
+}
+
+/// 参考地板的顶点：位置 + 顶点色。与网格分开布局——网格线不需要 UV，
 /// 硬塞进 32 字节的 `Vertex` 只是白白多传一份数据，还得让网格着色器声明一个
 /// 用不到的输入。
 #[repr(C)]
@@ -109,6 +131,10 @@ struct GpuPart {
     bind: Arc<wgpu::BindGroup>,
     /// 来自哪个网格（显示/隐藏按它过滤）。
     mesh: usize,
+    /// 来自哪个场景节点（`KHR_node_visibility` 按它过滤）。
+    node: u32,
+    /// 透射/体积材质：不提交到不透明 pass，留到折射 pass。
+    transmission: bool,
 }
 
 /// 上传到 GPU 的一份场景。
@@ -124,6 +150,14 @@ struct GpuScene {
     /// 各材质的 uniform 缓冲。只为持有生命周期，渲染时不直接读。
     #[allow(dead_code)]
     material_uniforms: Vec<wgpu::Buffer>,
+    /// 与 `material_uniforms` 一一对应的材质下标与 CPU 侧副本：
+    /// 指针动画每帧只改基色/自发光/UV 变换，写回时不必重建 bind group。
+    material_keys: Vec<usize>,
+    material_values: Vec<MaterialUniform>,
+    /// 顶点缓冲容量，`update_vertices` 越界检查用。
+    vertex_capacity: usize,
+    /// 当前有效节点可见性；渲染时跳过不可见节点的分区。
+    node_visible: Vec<bool>,
     /// 骨骼 storage buffer 本体：bind group 会持有它，但显式留一份引用，
     /// 避免「绑定还在、缓冲先被回收」这类只在特定后端出现的时序问题。
     #[allow(dead_code)]
@@ -198,6 +232,13 @@ pub struct Gfx {
     /// 都自带一份绑定（静态资产放一份恒等矩阵），不留「可选绑定」的分支。
     bone_layout: wgpu::BindGroupLayout,
     depth: Option<wgpu::TextureView>,
+    /// 不透明场景先画到这张离屏纹理；透射材质在第二遍采样它做屏幕空间折射。
+    #[allow(dead_code)]
+    scene_color: wgpu::Texture,
+    scene_color_view: wgpu::TextureView,
+    scene_color_bind: wgpu::BindGroup,
+    scene_sampler: wgpu::Sampler,
+    transmission_pipeline: wgpu::RenderPipeline,
     scene: Option<GpuScene>,
     /// 参考地板：常驻的一条线段缓冲。没有模型的空窗口靠它证明「视口活着」，
     /// 有模型时它就是地面参照，所以一直画、不随 `clear_scene` 消失。
@@ -350,6 +391,7 @@ impl Gfx {
                 texture_entry(6),
                 texture_entry(7),
                 texture_entry(8),
+                texture_entry(9),
             ],
         });
 
@@ -385,6 +427,8 @@ impl Gfx {
                     params: [0.0, 0.85, 1.0, 1.0],
                     flags: [0.0; 4],
                     flags2: [0.0; 4],
+                    volume: [0.0; 4],
+                    uv: uv_uniform(&[UvTransform::default(); UV_SLOT_COUNT]),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
@@ -427,6 +471,10 @@ impl Gfx {
                     wgpu::BindGroupEntry {
                         binding: 8,
                         resource: wgpu::BindingResource::TextureView(&black_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
                     },
                 ],
             })
@@ -803,6 +851,96 @@ impl Gfx {
             ..Default::default()
         });
 
+        // ---- 透射 / 折射：不透明场景先画进离屏纹理 ----
+        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("asset3d-viewport-scene-sampler"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            ..Default::default()
+        });
+        let (scene_color, scene_color_view) = create_scene_color(&device, &config);
+        let scene_color_bind =
+            create_scene_color_bind(&device, &ui_layout, &scene_color_view, &scene_sampler);
+        let transmission_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("asset3d-viewport-transmission-pipeline-layout"),
+            bind_group_layouts: &[&bind_group_layout, &material_layout, &bone_layout, &ui_layout],
+            push_constant_ranges: &[],
+        });
+        let transmission_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("asset3d-viewport-transmission-pipeline"),
+            layout: Some(&transmission_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint16x4,
+                            offset: 32,
+                            shader_location: 3,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 40,
+                            shader_location: 4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_transmission",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                // 折射层是“空气”，它的深度与煤火/锅沿互相穿插；按深度剔除会只剩
+                // 一条后沿有波纹。Always 让整块罩面都参与采样，热浪才铺满开口。
+                depth_compare: wgpu::CompareFunction::Always,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let grid = reference_grid();
         // 场景侧的顶点是 32 字节的 `Vertex`（带 UV），地板只留位置 + 颜色。
         let packed: Vec<GridVertex> = grid
@@ -839,6 +977,11 @@ impl Gfx {
             fallback_bind,
             bone_layout,
             depth: Some(depth),
+            scene_color,
+            scene_color_view,
+            scene_color_bind,
+            scene_sampler,
+            transmission_pipeline,
             scene: None,
             grid_pipeline,
             grid_vertices,
@@ -872,7 +1015,8 @@ impl Gfx {
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("asset3d-viewport-vertices"),
                 contents: bytemuck::cast_slice(&scene.vertices),
-                usage: wgpu::BufferUsages::VERTEX,
+                // morph 动画每帧改写位置/法线，必须允许 queue.write_buffer。
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
             });
         let indices = self
             .device
@@ -915,6 +1059,8 @@ impl Gfx {
         // 所以共享同一个材质时用 Arc 传引用，而不是复制一份 GPU 资源。
         let mut cache: HashMap<usize, Arc<wgpu::BindGroup>> = HashMap::new();
         let mut material_uniforms: Vec<wgpu::Buffer> = Vec::new();
+        let mut material_keys: Vec<usize> = Vec::new();
+        let mut material_values: Vec<MaterialUniform> = Vec::new();
         let mut parts: Vec<GpuPart> = Vec::with_capacity(scene.parts.len());
         for part in &scene.parts {
             let bind = match cache.get(&part.material.key) {
@@ -922,38 +1068,42 @@ impl Gfx {
                 None => {
                     let material = &part.material;
                     let flag = |present: bool| if present { 1.0 } else { 0.0 };
+                    let uniform_value = MaterialUniform {
+                        base_color: material.base_color,
+                        emissive: [
+                            material.emissive[0],
+                            material.emissive[1],
+                            material.emissive[2],
+                            0.0,
+                        ],
+                        params: [
+                            material.metallic,
+                            material.roughness,
+                            material.normal_scale,
+                            material.occlusion_strength,
+                        ],
+                        flags: [
+                            flag(material.texture.is_some()),
+                            flag(material.normal.is_some()),
+                            flag(material.metallic_roughness.is_some()),
+                            flag(material.metallic_texture.is_some()),
+                        ],
+                        flags2: [
+                            flag(material.roughness_texture.is_some()),
+                            flag(material.occlusion.is_some()),
+                            flag(material.emissive_texture.is_some()),
+                            flag(material.thickness_texture.is_some()),
+                        ],
+                        volume: [material.transmission, material.thickness, 0.0, 0.0],
+                        uv: uv_uniform(&material.uv),
+                    };
                     let uniform = self
                         .device
                         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("asset3d-viewport-material"),
-                            contents: bytemuck::bytes_of(&MaterialUniform {
-                                base_color: material.base_color,
-                                emissive: [
-                                    material.emissive[0],
-                                    material.emissive[1],
-                                    material.emissive[2],
-                                    0.0,
-                                ],
-                                params: [
-                                    material.metallic,
-                                    material.roughness,
-                                    material.normal_scale,
-                                    material.occlusion_strength,
-                                ],
-                                flags: [
-                                    flag(material.texture.is_some()),
-                                    flag(material.normal.is_some()),
-                                    flag(material.metallic_roughness.is_some()),
-                                    flag(material.metallic_texture.is_some()),
-                                ],
-                                flags2: [
-                                    flag(material.roughness_texture.is_some()),
-                                    flag(material.occlusion.is_some()),
-                                    flag(material.emissive_texture.is_some()),
-                                    0.0,
-                                ],
-                            }),
-                            usage: wgpu::BufferUsages::UNIFORM,
+                            contents: bytemuck::bytes_of(&uniform_value),
+                            // 指针动画会改写基色/UV 变换，必须允许 queue.write_buffer。
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                         });
                     // 色彩空间按槽位分：颜色类（基色 / 自发光）走 sRGB，数据类
                     // （法线 / ORM / 金属度 / 粗糙度 / 遮蔽）必须是线性纹理，
@@ -970,6 +1120,7 @@ impl Gfx {
                     let roughness = upload(&material.roughness_texture, false);
                     let occlusion = upload(&material.occlusion, false);
                     let emissive = upload(&material.emissive_texture, true);
+                    let thickness = upload(&material.thickness_texture, false);
                     // 没贴图就绑兜底：白 × 系数 = 只用系数，平法线 = 不扰动法线，
                     // 黑 = 没有自发光。
                     let base_view = base.as_ref().unwrap_or(&self.white_view);
@@ -979,6 +1130,7 @@ impl Gfx {
                     let roughness_view = roughness.as_ref().unwrap_or(&self.white_view);
                     let occlusion_view = occlusion.as_ref().unwrap_or(&self.white_view);
                     let emissive_view = emissive.as_ref().unwrap_or(&self.black_view);
+                    let thickness_view = thickness.as_ref().unwrap_or(&self.white_view);
                     let bind = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         // 用材质名做调试标签：抓帧（RenderDoc / PIX）时能直接看出
                         // 哪一段是哪个材质，比 20 个同名 "material-bind" 强。
@@ -1025,10 +1177,16 @@ impl Gfx {
                                 binding: 8,
                                 resource: wgpu::BindingResource::TextureView(emissive_view),
                             },
+                            wgpu::BindGroupEntry {
+                                binding: 9,
+                                resource: wgpu::BindingResource::TextureView(thickness_view),
+                            },
                         ],
                     }));
                     cache.insert(part.material.key, Arc::clone(&bind));
                     material_uniforms.push(uniform);
+                    material_keys.push(part.material.key);
+                    material_values.push(uniform_value);
                     bind
                 }
             };
@@ -1037,6 +1195,10 @@ impl Gfx {
                 index_count: part.index_count,
                 bind,
                 mesh: part.mesh,
+                node: part.node,
+                transmission: part.material.transmission > 0.01
+                    && (part.material.thickness > 0.0
+                        || part.material.thickness_texture.is_some()),
             });
         }
 
@@ -1048,6 +1210,10 @@ impl Gfx {
             // 缓冲句柄留着：bind group 会自己抓住资源，但保留一份引用能避免
             // 「绑定还在、缓冲先被回收」这种只在特定后端出现的时序问题。
             material_uniforms,
+            material_keys,
+            material_values,
+            vertex_capacity: scene.vertices.len(),
+            node_visible: scene.node_visible.clone(),
             bone_buffer,
             bone_capacity: bone_matrix_count,
         });
@@ -1158,6 +1324,61 @@ impl Gfx {
 
     /// 每帧改写蒙皮矩阵。长度必须先核对：`bone_capacity` 是建缓冲时的槽位数，
     /// 越界写会被校验层拦住（发布版则是未定义行为）。
+    /// morph 权重变化后重传整份顶点流。样本里的 morph 网格都不大；真遇到
+    /// 几十万顶点的资产，CPU 侧改写 + 整块上传会比每帧重建场景便宜。
+    pub fn update_vertices(&mut self, vertices: &[Vertex]) {
+        let Some(scene) = &self.scene else {
+            return;
+        };
+        if vertices.is_empty() || vertices.len() > scene.vertex_capacity {
+            return;
+        }
+        self.queue
+            .write_buffer(&scene.vertices, 0, bytemuck::cast_slice(vertices));
+    }
+
+    /// 更新 `KHR_node_visibility` 的逐节点有效可见性。
+    pub fn set_node_visibility(&mut self, visible: &[bool]) {
+        let Some(scene) = &mut self.scene else {
+            return;
+        };
+        if scene.node_visible.len() == visible.len() {
+            scene.node_visible.clone_from_slice(visible);
+        } else {
+            scene.node_visible = visible.to_vec();
+        }
+    }
+
+    /// 把指针动画算出的基色 / 自发光 / UV 变换写回材质 uniform。
+    ///
+    /// 只改动态字段，贴图绑定与其它 PBR 参数保持 `set_scene` 时的值——每帧重建
+    /// bind group 会把动画播放变成显存分配风暴。
+    pub fn apply_material_states(&mut self, states: &[MaterialState]) {
+        let Some(scene) = &mut self.scene else {
+            return;
+        };
+        for (slot, key) in scene.material_keys.iter().enumerate() {
+            let Some(state) = states.get(*key) else {
+                continue;
+            };
+            let Some(value) = scene.material_values.get_mut(slot) else {
+                continue;
+            };
+            value.base_color = state.base_color;
+            value.emissive = [
+                state.emissive[0],
+                state.emissive[1],
+                state.emissive[2],
+                0.0,
+            ];
+            value.uv = uv_uniform(&state.uv);
+            if let Some(buffer) = scene.material_uniforms.get(slot) {
+                self.queue
+                    .write_buffer(buffer, 0, bytemuck::bytes_of(value));
+            }
+        }
+    }
+
     pub fn update_bones(&mut self, matrices: &[[f32; 16]]) {
         let Some(scene) = &self.scene else {
             return;
@@ -1315,6 +1536,15 @@ impl Gfx {
         self.surface.configure(&self.device, &self.config);
         // 深度缓冲必须跟着 surface 一起重建，否则大小不一致会直接 panic。
         self.depth = Some(create_depth(&self.device, &self.config));
+        let (texture, view) = create_scene_color(&self.device, &self.config);
+        self.scene_color = texture;
+        self.scene_color_view = view;
+        self.scene_color_bind = create_scene_color_bind(
+            &self.device,
+            &self.ui.layout,
+            &self.scene_color_view,
+            &self.scene_sampler,
+        );
         self.configured = true;
     }
 
@@ -1359,9 +1589,9 @@ impl Gfx {
             });
         {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("asset3d-viewport-pass"),
+                label: Some("asset3d-viewport-opaque-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &self.scene_color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(CLEAR),
@@ -1405,9 +1635,17 @@ impl Gfx {
                     // 一个分区一个 draw call：换材质只换 bind group，不重建管线、
                     // 不重传缓冲。几十个材质的资产也就是几十次切换，肉眼无感。
                     for part in &scene.parts {
-                        if self.hidden_meshes.contains(&part.mesh) {
+                        if part.transmission
+                            || self.hidden_meshes.contains(&part.mesh)
+                            || !scene
+                                .node_visible
+                                .get(part.node as usize)
+                                .copied()
+                                .unwrap_or(true)
+                        {
                             continue;
-                        }                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                        }
+                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
                         pass.draw_indexed(
                             part.index_start..part.index_start + part.index_count,
                             0,
@@ -1416,8 +1654,83 @@ impl Gfx {
                     }
                 }
             }
-            // 骨骼线框：模型的 draw 都发完之后再画，`Always` 深度比较让它浮在
-            // 最前面——这样「关节到底在身体里的哪儿」才看得出来。
+            // 时间轴与骨骼线框不在这一遍画：它们属于“屏幕叠加”，要压在不透明
+            // 场景之上而不是被折射进 scene_color。
+        }
+        // 把离屏不透明场景贴回交换链；透射材质随后采样这张纹理做折射。
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("asset3d-viewport-blit-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.ui.pipeline);
+            pass.set_bind_group(0, &self.scene_color_bind, &[]);
+            pass.draw(0..6, 0..1);
+        }
+        // 透射/折射 + 骨骼线框 + 选中框：统一在 surface 上画，深度从离屏 pass 继承。
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("asset3d-viewport-transmission-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: self.depth.as_ref().map(|depth| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(scene) = &self.scene {
+                let has_transmission = scene.parts.iter().any(|part| part.transmission);
+                if has_transmission {
+                    pass.set_pipeline(&self.transmission_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(2, &scene.bones, &[]);
+                    pass.set_bind_group(3, &self.scene_color_bind, &[]);
+                    pass.set_vertex_buffer(0, scene.vertices.slice(..));
+                    pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    for part in &scene.parts {
+                        if !part.transmission
+                            || self.hidden_meshes.contains(&part.mesh)
+                            || !scene
+                                .node_visible
+                                .get(part.node as usize)
+                                .copied()
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                        pass.draw_indexed(
+                            part.index_start..part.index_start + part.index_count,
+                            0,
+                            0..1,
+                        );
+                    }
+                }
+            }
             if self.skeleton_visible {
                 if let Some(skeleton) = &self.skeleton {
                     if skeleton.capacity > 0 {
@@ -1428,17 +1741,12 @@ impl Gfx {
                     }
                 }
             }
-            // 正在编辑的部件：橙色 AABB 线框，浮在所有几何之上。
             if let Some((buffer, count)) = &self.selection_box {
                 pass.set_pipeline(&self.skeleton_pipeline);
                 pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_vertex_buffer(0, buffer.slice(..));
                 pass.draw(0..*count, 0..1);
             }
-            // 时间轴不在这里画：覆盖层的管线没有深度模板状态，而这一段 pass 带了
-            // `Depth32Float`——wgpu 要求两者必须一致。与其给它挂一份用不到的深度
-            // 状态（还得配一次 depth attachment），不如让覆盖层独占一个不带深度的
-            // pass，本来它也不参与深度测试。
         }
         // 覆盖层单独一个 pass：`LoadOp::Load` 保住上一段画好的模型与骨架，不 Clear。
         if self.timeline.visible {
@@ -1664,6 +1972,50 @@ fn create_solid_texture(
         },
     );
     texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn create_scene_color(
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("asset3d-viewport-scene-color"),
+        size: wgpu::Extent3d {
+            width: config.width.max(1),
+            height: config.height.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: config.format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+    (texture, view)
+}
+
+fn create_scene_color_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("asset3d-viewport-scene-color-bind"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
 }
 
 fn create_depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> wgpu::TextureView {

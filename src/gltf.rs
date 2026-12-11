@@ -105,6 +105,22 @@ pub fn import(
         })
         .collect();
 
+    // `KHR_node_visibility` 的显式值：只记写出来的节点，缺省一律可见。
+    // glTF 的可见性是**继承**的：父节点 false 时整棵子树都不画，展开在视口侧做。
+    doc.node_visibility = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(index, node)| {
+            let visible = node
+                .pointer("/extensions/KHR_node_visibility/visible")
+                .and_then(Value::as_bool)?;
+            Some(crate::air::AirNodeVisibility {
+                node: index as u32,
+                visible,
+            })
+        })
+        .collect();
+
     // ---- 材质与贴图 ----
     let images = g.array("images");
     let mut texture_of_image: HashMap<u32, u32> = HashMap::new();
@@ -188,6 +204,52 @@ pub fn import(
             metallic_defaulted += 1;
         }
         doc.materials.push(built);
+        // `KHR_texture_transform` 是贴图引用上的扩展；视口按「材质 × 槽位」应用。
+        // 这里只记 AIR 实际会渲染的五个槽位，扩展材质（clearcoat / sheen / ...）
+        // 的变换也会被 pointer 动画引用，但视口没有对应采样器，先不假装支持。
+        let pbr = material.get("pbrMetallicRoughness");
+        for (slot, texture_json) in [
+            ("baseColorTexture", pbr.and_then(|p| p.get("baseColorTexture"))),
+            (
+                "metallicRoughnessTexture",
+                pbr.and_then(|p| p.get("metallicRoughnessTexture")),
+            ),
+            ("normalTexture", material.get("normalTexture")),
+            ("occlusionTexture", material.get("occlusionTexture")),
+            ("emissiveTexture", material.get("emissiveTexture")),
+            (
+                "thicknessTexture",
+                material.pointer("/extensions/KHR_materials_volume/thicknessTexture"),
+            ),
+        ] {
+            if let Some(transform) = texture_transform_of(texture_json, material_index as u32, slot)
+            {
+                doc.texture_transforms.push(transform);
+            }
+        }
+        let extensions = material.get("extensions");
+        let transmission = extensions
+            .and_then(|ext| ext.pointer("/KHR_materials_transmission/transmissionFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let volume = extensions.and_then(|ext| ext.get("KHR_materials_volume"));
+        let thickness = volume
+            .and_then(|ext| ext.get("thicknessFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let thickness_texture = resolve_texture(
+            &g,
+            volume.and_then(|ext| ext.get("thicknessTexture")),
+            &texture_of_image,
+        );
+        if transmission > 0.0 || thickness > 0.0 || thickness_texture.is_some() {
+            doc.material_extensions.push(crate::air::AirMaterialExtension {
+                material: material_index as u32,
+                transmission,
+                thickness,
+                thickness_texture,
+            });
+        }
     }
     if metallic_defaulted > 0 {
         doc.note(format!(
@@ -1130,6 +1192,42 @@ fn resolve_texture(
     texture_of_image.get(&(image_index as u32)).copied()
 }
 
+/// 解析贴图引用上的 `KHR_texture_transform`。没有扩展就返回 `None`（等价于单位变换）。
+fn texture_transform_of(
+    texture_json: Option<&Value>,
+    material: u32,
+    slot: &str,
+) -> Option<crate::air::AirTextureTransform> {
+    let texture = texture_json?;
+    let extension = texture.pointer("/extensions/KHR_texture_transform")?;
+    let mut offset = [0.0f32; 2];
+    let mut scale = [1.0f32; 2];
+    if let Some(array) = extension.get("offset").and_then(Value::as_array) {
+        for (index, value) in array.iter().take(2).enumerate() {
+            offset[index] = value.as_f64().unwrap_or(0.0) as f32;
+        }
+    }
+    if let Some(array) = extension.get("scale").and_then(Value::as_array) {
+        for (index, value) in array.iter().take(2).enumerate() {
+            scale[index] = value.as_f64().unwrap_or(1.0) as f32;
+        }
+    }
+    Some(crate::air::AirTextureTransform {
+        material,
+        slot: slot.to_string(),
+        offset,
+        rotation: extension
+            .get("rotation")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32,
+        scale,
+        tex_coord: texture
+            .get("texCoord")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32,
+    })
+}
+
 fn factor3(material: &Value, key: &str) -> [f32; 3] {
     material
         .get(key)
@@ -1360,11 +1458,13 @@ fn read_mat4(g: &Gltf<'_>, buffers: &[Vec<u8>], accessor_index: u64) -> Result<V
 
 /// glTF 的采样器插值模式 → AIR 轨道插值模式。
 ///
-/// 只认 STEP 与 LINEAR 两种：CUBICSPLINE 的切线在提取阶段已丢弃，保留字面量只会
-/// 让播放端以为能做三次插值；大小写不敏感是因为不同导出器写法不统一。
+/// CUBICSPLINE 的 in/out 切线现在原样写进 `AirTrack`，播放端按三次 Hermite 求值；
+/// 大小写不敏感是因为不同导出器写法不统一。
 fn air_interpolation(raw: &str) -> &'static str {
     if raw.eq_ignore_ascii_case("step") {
         crate::air::INTERPOLATION_STEP
+    } else if raw.eq_ignore_ascii_case("cubicspline") {
+        crate::air::INTERPOLATION_CUBIC
     } else {
         crate::air::INTERPOLATION_LINEAR
     }
@@ -1711,6 +1811,11 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
             duration: 0.0,
             tracks: Vec::new(),
         };
+        let mut pointer_clip = crate::air::AirPointerAnimation {
+            name: clip.name.clone(),
+            duration: 0.0,
+            tracks: Vec::new(),
+        };
         for channel in animation
             .get("channels")
             .and_then(Value::as_array)
@@ -1718,14 +1823,92 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
             .unwrap_or_default()
         {
             let target = channel.get("target").cloned().unwrap_or(Value::Null);
-            let Some(node) = target.get("node").and_then(Value::as_u64) else {
-                continue;
-            };
             let property = target
                 .get("path")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_string();
+            // `KHR_animation_pointer`：没有 node，target 里只有 pointer 字符串。
+            if property == "pointer" {
+                let Some(pointer) = target
+                    .pointer("/extensions/KHR_animation_pointer/pointer")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                let Some(sampler) = channel
+                    .get("sampler")
+                    .and_then(Value::as_u64)
+                    .and_then(|s| samplers.get(s as usize))
+                else {
+                    continue;
+                };
+                let interpolation = sampler
+                    .get("interpolation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("LINEAR");
+                let (Some(input), Some(output)) = (
+                    sampler.get("input").and_then(Value::as_u64),
+                    sampler.get("output").and_then(Value::as_u64),
+                ) else {
+                    continue;
+                };
+                let components = g
+                    .array("accessors")
+                    .get(output as usize)
+                    .and_then(|accessor| accessor.get("type"))
+                    .and_then(Value::as_str)
+                    .map(type_components)
+                    .unwrap_or(1)
+                    .min(4);
+                let times: Vec<f32> = match g.read_scalars(buffers, input, 1, false) {
+                    Ok(rows) => rows.iter().map(|row| row[0]).collect(),
+                    Err(err) => {
+                        doc.note(format!("动画 `{}` 的 pointer 时间轴读取失败：{err}", clip.name));
+                        continue;
+                    }
+                };
+                let values = match g.read_scalars(buffers, output, components, false) {
+                    Ok(rows) => rows,
+                    Err(err) => {
+                        doc.note(format!("动画 `{}` 的 pointer 关键帧读取失败：{err}", clip.name));
+                        continue;
+                    }
+                };
+                let mut picked: Vec<[f32; 4]> = Vec::with_capacity(times.len());
+                if interpolation == "CUBICSPLINE" {
+                    if values.len() >= times.len() * 3 {
+                        for index in 0..times.len() {
+                            picked.push(values[index * 3 + 1]);
+                        }
+                    } else {
+                        doc.note(format!(
+                            "动画 `{}` 的 pointer `{pointer}` 声明 CUBICSPLINE 但数据量不足，已按线性截取",
+                            clip.name
+                        ));
+                        picked.extend(values.iter().take(times.len()).copied());
+                    }
+                } else {
+                    picked.extend(values.iter().take(times.len()).copied());
+                }
+                if picked.len() < 2 {
+                    continue;
+                }
+                if let Some(last) = times.last() {
+                    pointer_clip.duration = pointer_clip.duration.max(*last);
+                }
+                pointer_clip.tracks.push(crate::air::AirPointerTrack {
+                    pointer,
+                    interpolation: air_interpolation(interpolation).to_string(),
+                    times,
+                    values: picked,
+                });
+                continue;
+            }
+            let Some(node) = target.get("node").and_then(Value::as_u64) else {
+                continue;
+            };
             if !matches!(property.as_str(), "translation" | "rotation" | "scale" | "weights") {
                 continue;
             }
@@ -1824,10 +2007,15 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
             // CUBICSPLINE 每个关键帧存 3 组（入切线/值/出切线），只取中间那组；
             // 不处理会让轨道以三倍速播放且插值完全错乱。
             let mut picked: Vec<[f32; 4]> = Vec::with_capacity(times.len());
+            let mut in_tangents: Vec<[f32; 4]> = Vec::new();
+            let mut out_tangents: Vec<[f32; 4]> = Vec::new();
             if interpolation == "CUBICSPLINE" {
                 if values.len() >= times.len() * 3 {
                     for i in 0..times.len() {
+                        // glTF：每帧顺序是 inTangent / value / outTangent。
+                        in_tangents.push(values[i * 3]);
                         picked.push(values[i * 3 + 1]);
+                        out_tangents.push(values[i * 3 + 2]);
                     }
                 } else {
                     doc.note(format!(
@@ -1851,17 +2039,21 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
                 }
                 values_out.push(row);
             }
+            if in_tangents.len() != values_out.len() || out_tangents.len() != values_out.len() {
+                in_tangents.clear();
+                out_tangents.clear();
+            }
             if let Some(last) = times.last() {
                 clip.duration = clip.duration.max(*last);
             }
             clip.tracks.push(AirTrack {
                 node: node as u32,
                 property,
-                // STEP 的语义是「保持前一帧」，必须原样带进 AIR；CUBICSPLINE 的切线
-                // 上面已丢弃，只能降级成 linear。
                 interpolation: air_interpolation(interpolation).to_string(),
                 times,
                 values: values_out,
+                in_tangents,
+                out_tangents,
             });
         }
         if !clip.tracks.is_empty() {
@@ -1869,6 +2061,9 @@ fn extract_animations(doc: &mut AirDoc, g: &Gltf<'_>, buffers: &[Vec<u8>]) {
         }
         if !morph_clip.tracks.is_empty() {
             doc.morph_animations.push(morph_clip);
+        }
+        if !pointer_clip.tracks.is_empty() {
+            doc.pointer_animations.push(pointer_clip);
         }
     }
 }
@@ -1879,16 +2074,63 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn interpolation_mapping_only_keeps_step() {
+    fn interpolation_mapping_keeps_step_linear_and_cubic() {
         assert_eq!(air_interpolation("STEP"), crate::air::INTERPOLATION_STEP);
         assert_eq!(air_interpolation("step"), crate::air::INTERPOLATION_STEP);
         assert_eq!(air_interpolation("LINEAR"), crate::air::INTERPOLATION_LINEAR);
-        // CUBICSPLINE 的切线已丢弃，必须降级，绝不能把名字原样带出去。
         assert_eq!(
             air_interpolation("CUBICSPLINE"),
-            crate::air::INTERPOLATION_LINEAR
+            crate::air::INTERPOLATION_CUBIC
         );
         assert_eq!(air_interpolation("随便写的"), crate::air::INTERPOLATION_LINEAR);
+    }
+
+    #[test]
+    fn texture_transform_and_node_visibility_are_imported() {
+        let texture = json!({
+            "index": 0,
+            "texCoord": 1,
+            "extensions": {
+                "KHR_texture_transform": {
+                    "offset": [0.25, 0.5],
+                    "rotation": 1.25,
+                    "scale": [2.0, 3.0]
+                }
+            }
+        });
+        let transform = texture_transform_of(Some(&texture), 7, "baseColorTexture")
+            .expect("KHR_texture_transform 应被解析");
+        assert_eq!(transform.material, 7);
+        assert_eq!(transform.slot, "baseColorTexture");
+        assert_eq!(transform.offset, [0.25, 0.5]);
+        assert_eq!(transform.scale, [2.0, 3.0]);
+        assert_eq!(transform.rotation, 1.25);
+        assert_eq!(transform.tex_coord, 1);
+        assert!(texture_transform_of(None, 0, "normalTexture").is_none());
+
+        // 无扩展的默认节点可见性不单独落记录；显式 false 的节点要保留。
+        let nodes = json!([
+            { "name": "root" },
+            { "name": "hidden", "extensions": { "KHR_node_visibility": { "visible": false } } }
+        ]);
+        let visibility: Vec<crate::air::AirNodeVisibility> = nodes
+            .as_array()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, node)| {
+                let visible = node
+                    .pointer("/extensions/KHR_node_visibility/visible")
+                    .and_then(Value::as_bool)?;
+                Some(crate::air::AirNodeVisibility {
+                    node: index as u32,
+                    visible,
+                })
+            })
+            .collect();
+        assert_eq!(visibility.len(), 1);
+        assert_eq!(visibility[0].node, 1);
+        assert!(!visibility[0].visible);
     }
 
     /// 造一个最小的 float VEC3 accessor 文档，`buffers` 只放一份 12 字节数据。
