@@ -43,44 +43,20 @@ mod pipe;
 // 资产解析链（与 `main.rs` 的 `mod` 列表同源）：视口要自己解析资产，不能只靠
 // 宿主的 `tools` 输出——两个 exe 是独立编译单元，没有可共享的 crate 边界。
 // 复用源文件而不是复制一份，保证「宿主读出来的 AIR」与「视口画出来的形状」永远一致。
-#[path = "../air.rs"]
-#[allow(dead_code)]
-mod air;
-#[path = "../fbx.rs"]
-#[allow(dead_code)]
-mod fbx;
-#[path = "../gltf.rs"]
-#[allow(dead_code)]
-mod gltf;
-#[path = "../vrm.rs"]
-#[allow(dead_code)]
-mod vrm;
-#[path = "../util.rs"]
-#[allow(dead_code)]
-mod util;
-#[path = "../air_bin.rs"]
-#[allow(dead_code)]
-mod air_bin;
 // 导出核心：AIR 编码 / 回读自检 / 加载器模板。与插件 `tools.rs` 调的是**同一份**
 // 源码（不是复制），所以 GUI 按钮导出的字节与插件导出逐比特一致——格式只在
 // `export_core.rs` 里定义一次。
-#[path = "../export_core.rs"]
-#[allow(dead_code)]
-mod export_core;
 // 贴图绑定：与插件 `export_asset` 读同一份 `.texmap.json`、用同一套匹配与编码。
 // 视口这一侧多用「扫目录自动匹配」和「相对路径落盘」，插件那侧只能经宿主读盘，
 // 所以模块里把「怎么读字节」留给调用方注入。
-#[path = "../texmap.rs"]
-mod texmap;
 // 动作合并：与插件 `merge_animations` 工具共用同一份映射/改名逻辑。
-#[path = "../anim_merge.rs"]
-mod anim_merge;
 // 头发次级运动 + 碰撞烘焙：与插件工具共用同一份实现。
-#[path = "../hair.rs"]
-mod hair;
 // 按部件拆分/改名：与插件导出共用同一份实现。
-#[path = "../parts.rs"]
-mod parts;
+
+#[allow(dead_code)]
+pub use asset3d_core::{
+    air, air_bin, anim_merge, export_core, fbx, gltf, hair, parts, texmap, util, vrm,
+};
 
 mod viewport;
 

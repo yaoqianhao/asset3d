@@ -21,23 +21,17 @@
 //! 退出约定：`-32000` 是宿主侧的「进程已退出」哨兵（`EXITED_REPLY_CODE`），
 //! 插件任何情况下都不能用它当错误码，否则一次普通失败会被记成崩溃。
 
-mod air;
-mod air_bin;
-mod anim_merge;
 mod command;
-mod parts;
-mod export_core;
-mod fbx;
-mod gltf;
-mod hair;
 mod pipe;
 mod rpc;
-mod texmap;
 mod tools;
 mod ui;
-mod util;
 mod view;
-mod vrm;
+
+#[allow(dead_code)]
+pub use asset3d_core::{
+    air, air_bin, anim_merge, export_core, fbx, gltf, hair, parts, texmap, util, vrm,
+};
 
 use std::io::BufRead;
 use std::sync::Arc;
