@@ -11,6 +11,11 @@ description = "ai-ide 插件：读取 FBX/GLB 3D 资产，解析并归一化为�
 
 # 视口进程 `asset3d-gui.exe`（docs/24 §5.1）。与插件宿主分进程：winit 的事件
 # 循环会独占线程，塞进 stdio 帧泵里两边只会互相等死。
+# Reusable core (AIR / AIRB / glTF / FBX / export) for the anim-editor harness.
+[lib]
+name = "asset3d_core"
+path = "src/lib.rs"
+
 [[bin]]
 name = "asset3d-gui"
 path = "src/bin/asset3d-gui.rs"
