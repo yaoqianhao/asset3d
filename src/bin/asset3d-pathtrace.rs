@@ -53,6 +53,25 @@ fn main() {
                     options.seed = value.parse().unwrap_or(options.seed);
                 }
             }
+            "--density" => {
+                index += 1;
+                if let Some(value) = args.get(index) {
+                    options.density = value.parse().unwrap_or(options.density);
+                }
+            }
+            "--env" => {
+                index += 1;
+                options.env = args.get(index).map(std::path::PathBuf::from);
+            }
+            "--env-intensity" => {
+                index += 1;
+                if let Some(value) = args.get(index) {
+                    options.env_intensity = value.parse().unwrap_or(options.env_intensity);
+                }
+            }
+            "--no-denoise" => {
+                options.denoise = false;
+            }
             value if !value.starts_with("--") && asset.is_none() => {
                 asset = Some(PathBuf::from(value));
             }
@@ -76,9 +95,17 @@ fn main() {
         asset.with_file_name(format!("{stem}.pathtrace.png"))
     });
     eprintln!(
-        "path-trace: {}x{} / {} spp / {} bounces",
-        options.width, options.height, options.samples, options.bounces
+        "path-trace: {}x{} / {} spp / {} bounces / density {:.2} / denoise {}",
+        options.width,
+        options.height,
+        options.samples,
+        options.bounces,
+        options.density,
+        options.denoise
     );
+    if let Some(env) = &options.env {
+        eprintln!("path-trace: HDR 环境 {}", env.display());
+    }
     match render_file(&asset, &out, &options) {
         Ok(report) => eprintln!(
             "path-trace → {}（{} 三角形，{}s）",
@@ -93,6 +120,6 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "用法：asset3d-pathtrace <asset> --out <png> [--samples N] [--bounces N] [--width N] [--height N] [--seed N]"
+        "用法：asset3d-pathtrace <asset> --out <png> [--samples N] [--bounces N] [--width N] [--height N] [--seed N] [--density 0..1] [--env env.hdr] [--env-intensity N] [--no-denoise]"
     );
 }

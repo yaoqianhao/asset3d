@@ -439,12 +439,24 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 ```powershell
 cargo run --release --bin asset3d-pathtrace -- `
   glTF-Sample-Assets\Models\ScatteringSkull\glTF\ScatteringSkull.gltf `
-  --out skull.pathtrace.png --width 512 --height 512 --samples 512 --bounces 24
+  --out skull.pathtrace.png --width 512 --height 512 --samples 512 --bounces 24 `
+  --density 0.45
 ```
 
-- BVH + 蒙特卡洛路径追踪；体积内按自由程采样，Henyey-Greenstein 相函数、Fresnel 边界、Beer-Lambert 吸收。
-- 对 `KHR_materials_scatter` 材质生成真正的多次散射 BSSRDF 参考图，不再走 4 层屏幕剥离。
-- 当前离线器使用节点的绑定变换和材质因子（base/scatter/attenuation/IOR），**不采样贴图、不播放蒙皮/动画**；它是材质参考渲染器，不是完整离线动画渲染器。
+需要 HDR 环境光时：
+
+```powershell
+dist\asset3d-pathtrace.exe model.glb --out model.png --env studio.hdr --env-intensity 1.2
+```
+
+- BVH + 蒙特卡洛路径追踪；`KHR_materials_scatter` 在闭合体积内做多次散射 BSSRDF，不再走 4 层屏幕剥离。
+- **纹理采样**：baseColor / occlusion / thickness 贴图（sRGB→线性、双线性、wrap）。
+- **异质密度场**：`--density 0..1` 用 3D value noise 调制消光系数，体积内用 delta tracking（Woodcock）采样，`0` 退化为均匀介质。
+- **重要性采样**：余弦/HG 相函数；HDR 环境按亮度 CDF 采样方向并做 NEE。
+- **HDR 环境光**：`--env env.hdr --env-intensity N`；支持 Radiance `.hdr`，背景和间接光都来自贴图。
+- **光谱/色散**：每个 sample 随机选 RGB 通道，按 `KHR_materials_dispersion` 给该通道不同的 IOR 做折射；多次采样合成彩色色散。
+- **去噪**：HDR 颜色双边滤波（默认开启，`--no-denoise` 关闭）。
+- 当前仍使用节点的绑定变换，**不播放蒙皮/morph 动画**；它是材质参考渲染器，不是完整离线动画渲染器。
 - 512×512 / 512 spp / 24 bounces 的 ScatteringSkull 约 36 秒（本机 CPU）。
 
 ![ScatteringSkull 路径追踪 BSSRDF](docs/images/scattering-skull-pathtrace.png)

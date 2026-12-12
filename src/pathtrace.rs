@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::Instant;
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 
 use crate::air::{AirDoc, AirMaterialExtension};
 
@@ -18,6 +18,11 @@ pub struct RenderOptions {
     pub samples: u32,
     pub bounces: u32,
     pub seed: u64,
+    /// 异质密度场强度（0 = 均匀介质，1 = 强对比）。
+    pub density: f32,
+    pub denoise: bool,
+    pub env: Option<std::path::PathBuf>,
+    pub env_intensity: f32,
 }
 
 impl Default for RenderOptions {
@@ -28,6 +33,10 @@ impl Default for RenderOptions {
             samples: 64,
             bounces: 16,
             seed: 0x5EED_1234,
+            density: 0.45,
+            denoise: true,
+            env: None,
+            env_intensity: 1.0,
         }
     }
 }
@@ -100,6 +109,7 @@ impl Aabb {
 struct Triangle {
     p: [Vec3; 3],
     n: [Vec3; 3],
+    uv: [Vec2; 3],
     material: usize,
 }
 
@@ -123,8 +133,164 @@ impl BvhNode {
 }
 
 #[derive(Clone)]
+struct Texture {
+    width: u32,
+    height: u32,
+    /// 线性 RGB + 原始 alpha（baseColor 已从 sRGB 转线性）。
+    pixels: Vec<[f32; 4]>,
+}
+
+impl Texture {
+    fn sample(&self, uv: Vec2) -> [f32; 4] {
+        if self.width == 0 || self.height == 0 {
+            return [1.0, 1.0, 1.0, 1.0];
+        }
+        let u = uv.x - uv.x.floor();
+        let v = uv.y - uv.y.floor();
+        let x = u * self.width as f32 - 0.5;
+        let y = v * self.height as f32 - 0.5;
+        let x0 = x.floor() as i32;
+        let y0 = y.floor() as i32;
+        let fx = x - x0 as f32;
+        let fy = y - y0 as f32;
+        let w = self.width as i32;
+        let h = self.height as i32;
+        let at = |x: i32, y: i32| {
+            let px = x.rem_euclid(w) as usize;
+            let py = y.rem_euclid(h) as usize;
+            self.pixels[py * self.width as usize + px]
+        };
+        let c00 = at(x0, y0);
+        let c10 = at(x0 + 1, y0);
+        let c01 = at(x0, y0 + 1);
+        let c11 = at(x0 + 1, y0 + 1);
+        let mut out = [0.0; 4];
+        for channel in 0..4 {
+            let top = c00[channel] * (1.0 - fx) + c10[channel] * fx;
+            let bottom = c01[channel] * (1.0 - fx) + c11[channel] * fx;
+            out[channel] = top * (1.0 - fy) + bottom * fy;
+        }
+        out
+    }
+}
+
+fn decode_textures(doc: &AirDoc) -> Vec<Option<Texture>> {
+    use base64::Engine as _;
+    doc.textures
+        .iter()
+        .map(|texture| {
+            let data = texture.data_base64.as_ref()?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(data)
+                .ok()?;
+            let image = image::load_from_memory(&bytes).ok()?.to_rgba8();
+            let width = image.width();
+            let height = image.height();
+            let mut pixels = Vec::with_capacity((width * height) as usize);
+            for pixel in image.pixels() {
+                pixels.push([
+                    srgb_to_linear(pixel[0] as f32 / 255.0),
+                    srgb_to_linear(pixel[1] as f32 / 255.0),
+                    srgb_to_linear(pixel[2] as f32 / 255.0),
+                    pixel[3] as f32 / 255.0,
+                ]);
+            }
+            Some(Texture {
+                width,
+                height,
+                pixels,
+            })
+        })
+        .collect()
+}
+
+fn srgb_to_linear(value: f32) -> f32 {
+    if value <= 0.04045 {
+        value / 12.92
+    } else {
+        ((value + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+struct Environment {
+    width: u32,
+    height: u32,
+    pixels: Vec<Vec3>,
+    cdf: Vec<f32>,
+    total: f32,
+    intensity: f32,
+}
+
+impl Environment {
+    fn load(path: &Path, intensity: f32) -> Result<Self, String> {
+        let image = image::open(path)
+            .map_err(|error| format!("读取 HDR 环境贴图 {} 失败：{error}", path.display()))?
+            .to_rgb32f();
+        let (width, height) = image.dimensions();
+        let mut pixels = Vec::with_capacity((width * height) as usize);
+        let mut cdf = Vec::with_capacity((width * height) as usize);
+        let mut total = 0.0;
+        for y in 0..height {
+            let theta = (y as f32 + 0.5) / height as f32 * std::f32::consts::PI;
+            let weight = theta.sin().max(0.0);
+            for x in 0..width {
+                let pixel = image.get_pixel(x, y);
+                let value = Vec3::new(pixel[0], pixel[1], pixel[2]);
+                pixels.push(value);
+                total += value.dot(Vec3::new(0.2126, 0.7152, 0.0722)) * weight;
+                cdf.push(total);
+            }
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+            cdf,
+            total: total.max(1e-6),
+            intensity,
+        })
+    }
+
+    fn radiance(&self, dir: Vec3) -> Vec3 {
+        let u = dir.x.atan2(dir.z) / std::f32::consts::TAU + 0.5;
+        let v = dir.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+        let x = (u * self.width as f32) as i32;
+        let y = (v * self.height as f32) as i32;
+        let x = x.rem_euclid(self.width as i32) as usize;
+        let y = y.clamp(0, self.height as i32 - 1) as usize;
+        self.pixels[y * self.width as usize + x] * self.intensity
+    }
+
+    /// 按亮度 CDF 采样方向；返回（方向、辐射、立体角 pdf）。
+    fn sample(&self, rng: &mut Rng) -> (Vec3, Vec3, f32) {
+        let target = rng.f32() * self.total;
+        let index = self
+            .cdf
+            .partition_point(|value| *value < target)
+            .min(self.cdf.len() - 1);
+        let x = index % self.width as usize;
+        let y = index / self.width as usize;
+        let u = (x as f32 + rng.f32()) / self.width as f32;
+        let v = (y as f32 + rng.f32()) / self.height as f32;
+        let phi = u * std::f32::consts::TAU;
+        let theta = v * std::f32::consts::PI;
+        let dir = Vec3::new(theta.sin() * phi.sin(), theta.cos(), theta.sin() * phi.cos());
+        let radiance = self.pixels[index] * self.intensity;
+        let luminance = radiance.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let pixel_pdf = (luminance / self.total).max(1e-8);
+        let solid_angle = (std::f32::consts::TAU / self.width as f32)
+            * (std::f32::consts::PI / self.height as f32)
+            * theta.sin().max(1e-4);
+        (dir, radiance, pixel_pdf / solid_angle)
+    }
+}
+
+#[derive(Clone)]
 struct TraceMaterial {
     base: Vec3,
+    base_texture: Option<usize>,
+    occlusion_texture: Option<usize>,
+    thickness_texture: Option<usize>,
     roughness: f32,
     metallic: f32,
     emissive: Vec3,
@@ -133,12 +299,16 @@ struct TraceMaterial {
     sigma_t: f32,
     g: f32,
     ior: f32,
+    dispersion: f32,
 }
 
 impl TraceMaterial {
     fn opaque(base: Vec3, roughness: f32, metallic: f32, emissive: Vec3) -> Self {
         Self {
             base,
+            base_texture: None,
+            occlusion_texture: None,
+            thickness_texture: None,
             roughness,
             metallic,
             emissive,
@@ -147,6 +317,7 @@ impl TraceMaterial {
             sigma_t: 0.0,
             g: 0.0,
             ior: 1.5,
+            dispersion: 0.0,
         }
     }
 }
@@ -156,6 +327,7 @@ struct Scene {
     nodes: Vec<BvhNode>,
     order: Vec<u32>,
     materials: Vec<TraceMaterial>,
+    textures: Vec<Option<Texture>>,
     min: Vec3,
     max: Vec3,
 }
@@ -165,6 +337,7 @@ struct Hit {
     t: f32,
     p: Vec3,
     n: Vec3,
+    uv: Vec2,
     material: usize,
     front: bool,
 }
@@ -199,6 +372,7 @@ impl Scene {
                             t,
                             p: ray.origin + ray.dir * t,
                             n,
+                            uv: tri.uv[0] * (1.0 - u - v) + tri.uv[1] * u + tri.uv[2] * v,
                             material: tri.material,
                             front: ray.dir.dot(n) < 0.0,
                         });
@@ -304,13 +478,17 @@ fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
                     bounds.grow(p[corner]);
                 }
                 let mut n = [Vec3::ZERO; 3];
+                let mut uv = [Vec2::ZERO; 3];
                 for corner in 0..3 {
                     let index = triangle[corner] as usize;
                     if let Some(normal) = mesh.normals.get(index) {
                         n[corner] = normal_matrix.transform_vector3(Vec3::from_array(*normal)).normalize();
                     }
+                    if let Some(coords) = mesh.uvs.get(index) {
+                        uv[corner] = Vec2::from_array(*coords);
+                    }
                 }
-                triangles.push(Triangle { p, n, material });
+                triangles.push(Triangle { p, n, uv, material });
             }
         }
     }
@@ -319,6 +497,7 @@ fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
         return Err("可视口路径追踪：文档里没有可渲染的三角形".to_string());
     }
 
+    let textures = decode_textures(doc);
     let mut extended = doc.material_extensions.iter();
     let mut materials = Vec::with_capacity(doc.materials.len());
     for material in &doc.materials {
@@ -335,7 +514,10 @@ fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
             material.metallic.clamp(0.0, 1.0),
             Vec3::from_array(material.emissive_factor),
         );
+        trace.base_texture = material.base_color_texture.map(|index| index as usize);
+        trace.occlusion_texture = material.occlusion_texture.map(|index| index as usize);
         if let Some(extension) = extension {
+            trace.thickness_texture = extension.thickness_texture.map(|index| index as usize);
             if extension.transmission > 0.5 && extension.thickness > 0.0 {
                 let scatter = Vec3::from_array(extension.scatter_color);
                 let scatter = if scatter.length_squared() > 1e-6 {
@@ -359,6 +541,7 @@ fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
                 } else {
                     1.5
                 };
+                trace.dispersion = extension.dispersion.max(0.0);
             }
         }
         materials.push(trace);
@@ -374,6 +557,7 @@ fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
         nodes,
         order,
         materials,
+        textures,
         min: bounds.min,
         max: bounds.max,
     })
@@ -560,18 +744,107 @@ fn sample_hg(n: Vec3, g: f32, rng: &mut Rng) -> Vec3 {
         .normalize()
 }
 
+fn material_albedo(scene: &Scene, material: &TraceMaterial, uv: Vec2) -> Vec3 {
+    let mut base = material.base;
+    if let Some(Some(texture)) = material
+        .base_texture
+        .and_then(|index| scene.textures.get(index))
+    {
+        let sample = texture.sample(uv);
+        base *= Vec3::new(sample[0], sample[1], sample[2]);
+    }
+    if let Some(Some(texture)) = material
+        .occlusion_texture
+        .and_then(|index| scene.textures.get(index))
+    {
+        let ao = texture.sample(uv)[0];
+        base *= 0.35 + 0.65 * ao.clamp(0.0, 1.0);
+    }
+    base
+}
+
+fn material_thickness(scene: &Scene, material: &TraceMaterial, uv: Vec2) -> f32 {
+    if let Some(Some(texture)) = material
+        .thickness_texture
+        .and_then(|index| scene.textures.get(index))
+    {
+        texture.sample(uv)[0].clamp(0.0, 1.0)
+    } else {
+        1.0
+    }
+}
+
+fn hash3(x: i32, y: i32, z: i32) -> f32 {
+    let mut h = (x as u32).wrapping_mul(374761393)
+        ^ (y as u32).wrapping_mul(668265263)
+        ^ (z as u32).wrapping_mul(2246822519);
+    h ^= h >> 13;
+    h = h.wrapping_mul(1274126177);
+    (h & 0x00FF_FFFF) as f32 / 16_777_216.0
+}
+
+fn value_noise(p: Vec3) -> f32 {
+    let x0 = p.x.floor() as i32;
+    let y0 = p.y.floor() as i32;
+    let z0 = p.z.floor() as i32;
+    let f = Vec3::new(p.x - x0 as f32, p.y - y0 as f32, p.z - z0 as f32);
+    let u = f * f * (Vec3::splat(3.0) - 2.0 * f);
+    let mut result = 0.0;
+    for dz in 0..2 {
+        for dy in 0..2 {
+            for dx in 0..2 {
+                let weight = (if dx == 0 { 1.0 - u.x } else { u.x })
+                    * (if dy == 0 { 1.0 - u.y } else { u.y })
+                    * (if dz == 0 { 1.0 - u.z } else { u.z });
+                result += hash3(x0 + dx, y0 + dy, z0 + dz) * weight;
+            }
+        }
+    }
+    result
+}
+
+fn density_noise(p: Vec3) -> f32 {
+    let mut value = 0.0;
+    let mut amplitude = 0.5;
+    let mut frequency = 1.0;
+    for _ in 0..3 {
+        value += value_noise(p * frequency) * amplitude;
+        frequency *= 2.03;
+        amplitude *= 0.5;
+    }
+    (value / 0.875).clamp(0.0, 1.0)
+}
+
 fn hg_phase(cos_theta: f32, g: f32) -> f32 {
     let denom = (1.0 + g * g - 2.0 * g * cos_theta).max(1e-4);
     (1.0 - g * g) / (4.0 * std::f32::consts::PI * denom.powf(1.5))
 }
 
-fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
+fn channel_ior(material: &TraceMaterial, channel: usize) -> f32 {
+    let shift = match channel {
+        0 => 1.0,
+        1 => 0.0,
+        _ => -1.0,
+    };
+    (material.ior + material.dispersion * shift * 0.06).clamp(1.0, 2.5)
+}
+
+fn trace(
+    scene: &Scene,
+    mut ray: Ray,
+    rng: &mut Rng,
+    bounces: u32,
+    channel: usize,
+    density_amount: f32,
+    environment: Option<&Environment>,
+) -> Vec3 {
     let light_dir = Vec3::new(0.45, 0.8, 0.35).normalize();
     let light = Vec3::splat(3.2);
     let mut throughput = Vec3::ONE;
     let mut radiance = Vec3::ZERO;
     let mut inside = false;
     let mut medium: Option<usize> = None;
+    let mut volume_scale = 1.0f32;
 
     for bounce in 0..bounces {
         if inside {
@@ -580,16 +853,46 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
             let Some(exit) = scene.hit(&ray, 1e-4, f32::INFINITY) else {
                 break;
             };
-            let sigma = material.sigma_t.max(1e-4);
-            let distance = -(1.0 - rng.f32()).ln() / sigma;
-            if distance < exit.t {
-                let p = ray.origin + ray.dir * distance;
+            let sigma_base = (material.sigma_t * volume_scale).max(1e-4);
+            let density_amount = density_amount.clamp(0.0, 0.95);
+            let sigma_max = (sigma_base * (1.0 + density_amount)).max(1e-4);
+            // 异质介质：delta tracking / Woodcock tracking。先在 majorant 下走
+            // 一步，再按局部密度接受；密度为 0 时退化为普通自由程采样。
+            let mut scattered_at = None;
+            let mut traveled = 0.0f32;
+            for _ in 0..256 {
+                let step = -(1.0 - rng.f32()).ln() / sigma_max;
+                traveled += step;
+                if traveled >= exit.t {
+                    break;
+                }
+                let p = ray.origin + ray.dir * traveled;
+                let modulation =
+                    1.0 + density_amount * (density_noise(p * 18.0) * 2.0 - 1.0);
+                let local_sigma = (sigma_base * modulation).max(0.0);
+                if rng.f32() < (local_sigma / sigma_max).min(1.0) {
+                    scattered_at = Some(p);
+                    break;
+                }
+            }
+            if let Some(p) = scattered_at {
                 let cos_theta = ray.dir.dot(light_dir);
                 let phase = hg_phase(cos_theta, material.g);
                 // 体积 NEE：用吸收项模拟光到达散射点的衰减。
-                let transmittance = (-sigma * 0.04).exp();
-                // 多个散射事件的 NEE 叠加；0.6 是预览曝光，不改物理路径。
+                let transmittance = (-sigma_max * 0.04).exp();
                 radiance += throughput * material.scatter * light * phase * transmittance * 4.0;
+                if let Some(environment) = environment {
+                    let (dir, incoming, pdf) = environment.sample(rng);
+                    let env_phase = hg_phase(ray.dir.dot(dir), material.g);
+                    if pdf > 1e-6 {
+                        radiance += throughput
+                            * material.scatter
+                            * incoming
+                            * env_phase
+                            / pdf
+                            * 0.35;
+                    }
+                }
                 if bounce >= 3 {
                     let q = throughput.max_element().clamp(0.05, 0.95);
                     if rng.f32() > q {
@@ -606,7 +909,7 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
             // 到达边界：折射出体积或内反射。
             let n = exit.n;
             let n_face = if ray.dir.dot(n) < 0.0 { n } else { -n };
-            let eta = material.ior;
+            let eta = channel_ior(material, channel);
             let cos_i = (-ray.dir).dot(n_face).max(0.0);
             let f = fresnel(cos_i, eta);
             if rng.f32() < f {
@@ -627,7 +930,10 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
         }
 
         let Some(hit) = scene.hit(&ray, 1e-4, f32::INFINITY) else {
-            radiance += throughput * Vec3::splat(0.02);
+            radiance += throughput
+                * environment
+                    .map(|env| env.radiance(ray.dir))
+                    .unwrap_or(Vec3::splat(0.02));
             break;
         };
         let material = &scene.materials[hit.material.min(scene.materials.len() - 1)];
@@ -635,7 +941,7 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
         let n_face = if ray.dir.dot(n) < 0.0 { n } else { -n };
 
         if material.volume {
-            let eta = 1.0 / material.ior;
+            let eta = 1.0 / channel_ior(material, channel);
             let cos_i = (-ray.dir).dot(n_face).max(0.0);
             let f = fresnel(cos_i, eta);
             if rng.f32() < f {
@@ -650,6 +956,7 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
             };
             // 透射进入体积时给一点环境入射能量；否则纯 NEE 在厚介质里偏暗。
             radiance += throughput * material.scatter * 0.08;
+            volume_scale = 0.5 + 0.5 * material_thickness(scene, material, hit.uv);
             ray.dir = dir;
             ray.origin = hit.p - n_face * 1e-5;
             inside = true;
@@ -657,6 +964,20 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
             continue;
         }
 
+        let albedo = material_albedo(scene, material, hit.uv);
+        if let Some(environment) = environment {
+            let (dir, incoming, pdf) = environment.sample(rng);
+            let cos = n_face.dot(dir).max(0.0);
+            if cos > 0.0 && pdf > 1e-6 {
+                let shadow = Ray {
+                    origin: hit.p + n_face * 1e-4,
+                    dir,
+                };
+                if !scene.occluded(&shadow, 1e-4, f32::INFINITY) {
+                    radiance += throughput * albedo * incoming * cos / (pdf * std::f32::consts::PI);
+                }
+            }
+        }
         let ndl = n_face.dot(light_dir).max(0.0);
         if ndl > 0.0 {
             let shadow_origin = hit.p + n_face * 1e-4;
@@ -665,18 +986,21 @@ fn trace(scene: &Scene, mut ray: Ray, rng: &mut Rng, bounces: u32) -> Vec3 {
                 dir: light_dir,
             };
             if !scene.occluded(&shadow, 1e-4, f32::INFINITY) {
-                radiance += throughput * material.base * light * ndl * 0.55;
+                radiance += throughput * albedo * light * ndl * 0.55;
             }
         }
-        radiance += throughput * material.base * 0.06;
+        radiance += throughput * albedo * 0.06;
         radiance += throughput * material.emissive;
 
         let new_dir = sample_cosine(n_face, rng);
-        throughput *= material.base;
+        throughput *= albedo;
         ray.origin = hit.p + n_face * 1e-5;
         ray.dir = new_dir;
     }
-    radiance
+    // 光谱采样：这次路径只代表一个 RGB 通道，避免用同一个 IOR 累加三色。
+    let mut out = Vec3::ZERO;
+    out[channel] = radiance[channel];
+    out
 }
 
 fn render_band(
@@ -687,6 +1011,8 @@ fn render_band(
     samples: u32,
     bounces: u32,
     seed: u64,
+    density: f32,
+    environment: Option<&Environment>,
     y0: u32,
     y1: u32,
 ) -> Vec<Vec3> {
@@ -700,13 +1026,51 @@ fn render_band(
                 );
                 let jx = x as f32 + rng.f32();
                 let jy = y as f32 + rng.f32();
+                let channel = (rng.next() % 3) as usize;
                 let ray = camera.ray(jx, jy, width, height);
-                sum += trace(scene, ray, &mut rng, bounces);
+                sum += trace(scene, ray, &mut rng, bounces, channel, density, environment) * 3.0;
             }
             out[((y - y0) * width + x) as usize] = sum / samples as f32;
         }
     }
     out
+}
+
+/// 颜色双边滤波：按 HDR 亮度差保护边缘，压低蒙特卡洛萤火虫与颗粒。
+fn denoise(input: &[Vec3], width: u32, height: u32) -> Vec<Vec3> {
+    let mut output = vec![Vec3::ZERO; input.len()];
+    let w = width as i32;
+    let h = height as i32;
+    for y in 0..h {
+        for x in 0..w {
+            let center = input[(y * w + x) as usize];
+            let center_luma = center.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+            let mut sum = Vec3::ZERO;
+            let mut weight = 0.0;
+            for dy in -2..=2 {
+                for dx in -2..=2 {
+                    let nx = x + dx;
+                    let ny = y + dy;
+                    if nx < 0 || ny < 0 || nx >= w || ny >= h {
+                        continue;
+                    }
+                    let sample = input[(ny * w + nx) as usize];
+                    let luma = sample.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+                    let spatial = (-(dx * dx + dy * dy) as f32 / 6.0).exp();
+                    let range = (-((luma - center_luma).powi(2)) / 0.02).exp();
+                    let w = spatial * range;
+                    sum += sample * w;
+                    weight += w;
+                }
+            }
+            output[(y * w + x) as usize] = if weight > 1e-6 {
+                sum / weight
+            } else {
+                center
+            };
+        }
+    }
+    output
 }
 
 fn tone_map(color: Vec3) -> [u8; 4] {
@@ -729,6 +1093,11 @@ pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result
     let started = Instant::now();
     let doc = crate::export_core::import_doc(source)?;
     let scene = build_scene(&doc)?;
+    let environment = options
+        .env
+        .as_deref()
+        .map(|path| Environment::load(path, options.env_intensity))
+        .transpose()?;
     let camera = Camera::fit(&scene, options.width, options.height);
     let threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -742,6 +1111,7 @@ pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result
         for band in 0..threads {
             let scene_ref = &scene;
             let options_ref = options;
+            let environment_ref = environment.as_ref();
             handles.push(scope.spawn(move || {
                 let y0 = (band * rows_per_band) as u32;
                 let y1 =
@@ -757,6 +1127,8 @@ pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result
                     options_ref.samples,
                     options_ref.bounces,
                     options_ref.seed,
+                    options_ref.density,
+                    environment_ref,
                     y0,
                     y1,
                 )
@@ -767,11 +1139,16 @@ pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result
         }
     });
 
-    let mut pixels = Vec::with_capacity((options.width * options.height * 4) as usize);
+    let mut colors = Vec::with_capacity((options.width * options.height) as usize);
     for band in &bands {
-        for color in band {
-            pixels.extend_from_slice(&tone_map(*color));
-        }
+        colors.extend_from_slice(band);
+    }
+    if options.denoise {
+        colors = denoise(&colors, options.width, options.height);
+    }
+    let mut pixels = Vec::with_capacity((options.width * options.height * 4) as usize);
+    for color in &colors {
+        pixels.extend_from_slice(&tone_map(*color));
     }
     image::save_buffer(
         out,

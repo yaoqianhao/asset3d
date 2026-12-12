@@ -273,6 +273,6 @@ foreach ($item in $artifacts) {
     Write-Host ('      {0}' -f (Format-Size $size)) -ForegroundColor DarkGray
 }
 Write-Host ''
-Write-Host ('zip 同名解压即得插件目录三件套；plugin.json 已由二进制的 --manifest 生成，与代码内工具表保持同源。') -ForegroundColor DarkGray
+Write-Host ('zip 同名解压即得插件目录三件套 + 离线路径追踪器；plugin.json 已由二进制的 --manifest 生成，与代码内工具表保持同源。') -ForegroundColor DarkGray
 Write-Host ('总耗时：{0:N1} 秒' -f $elapsed.TotalSeconds) -ForegroundColor Green
 exit 0
