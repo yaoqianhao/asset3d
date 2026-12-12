@@ -5,8 +5,8 @@
 
 .DESCRIPTION
     1. 定位 cargo 并校验可用性；
-    2. cargo build --release --bin asset3d --bin asset3d-gui；
-    3. 复制两个二进制到 dist\asset3d.exe、dist\asset3d-gui.exe；
+    2. cargo build --release --bin asset3d --bin asset3d-gui --bin asset3d-pathtrace；
+    3. 复制三个二进制到 dist\asset3d.exe、dist\asset3d-gui.exe、dist\asset3d-pathtrace.exe；
     4. 用 dist\asset3d.exe --manifest 生成 dist\plugin.json（UTF-8 无 BOM）；
     5. 打包版本化 zip：dist\asset3d-<version>-win-x64.zip；
     6. 打印全部产物的绝对路径与大小。
@@ -123,7 +123,7 @@ if ([string]::IsNullOrWhiteSpace($Version)) {
 }
 Write-Info ('版本   ：' + $Version + '（唯一真源：Cargo.toml [package] version）')
 
-foreach ($rel in @('src\main.rs', 'src\bin\asset3d-gui.rs')) {
+foreach ($rel in @('src\main.rs', 'src\bin\asset3d-gui.rs', 'src\bin\asset3d-pathtrace.rs')) {
     $full = Join-Path $RepoRoot $rel
     if (-not (Test-Path -LiteralPath $full)) {
         Stop-Failed ('缺少源码入口：' + $full)
@@ -134,11 +134,11 @@ $DistDir = Join-Path $RepoRoot 'dist'
 $ReleaseDir = Join-Path $RepoRoot 'target\release'
 
 # ---------------------------------------------------------------- 步骤 2
-Write-Step '编译两个二进制（cargo build --release）'
+Write-Step '编译三个二进制（cargo build --release）'
 
 Push-Location $RepoRoot
 try {
-    & $Cargo build --release --bin asset3d --bin asset3d-gui
+    & $Cargo build --release --bin asset3d --bin asset3d-gui --bin asset3d-pathtrace
     $buildRc = $LASTEXITCODE
 }
 finally {
@@ -156,7 +156,7 @@ if (-not (Test-Path -LiteralPath $DistDir)) {
     New-Item -ItemType Directory -Path $DistDir -Force | Out-Null
 }
 
-foreach ($bin in @('asset3d', 'asset3d-gui')) {
+foreach ($bin in @('asset3d', 'asset3d-gui', 'asset3d-pathtrace')) {
     $src = Join-Path $ReleaseDir ($bin + '.exe')
     if (-not (Test-Path -LiteralPath $src)) {
         Stop-Failed ('编译产物缺失：' + $src)
@@ -228,6 +228,7 @@ else {
     $zipItems = @(
         (Join-Path $DistDir 'asset3d.exe'),
         (Join-Path $DistDir 'asset3d-gui.exe'),
+        (Join-Path $DistDir 'asset3d-pathtrace.exe'),
         (Join-Path $DistDir 'plugin.json')
     )
     try {
@@ -252,6 +253,7 @@ $elapsed = $Watch.Elapsed
 $artifacts = @(
     (Join-Path $DistDir 'asset3d.exe'),
     (Join-Path $DistDir 'asset3d-gui.exe'),
+    (Join-Path $DistDir 'asset3d-pathtrace.exe'),
     $pluginJsonPath
 )
 if ($ZipPath) { $artifacts += $ZipPath }

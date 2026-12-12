@@ -432,6 +432,23 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 | `KHR_materials_scatter` | `material_extensions` | 4 层深度剥离 + 散射积分 + 2 尺度可分离扩散 + 深度权重合成；multiscatter 颜色、attenuation 吸收、相干折射、各向异性与 IOR 全部参与 |
 | `STEP` / `LINEAR` / `CUBICSPLINE` | `interpolation` + in/out 切线 | step 保持、linear 插值、cubic 走三次 Hermite |
 
+### 离线路径追踪 BSSRDF 参考图
+
+实时视口是屏幕空间近似；需要物理参考时用独立的 CPU 路径追踪器：
+
+```powershell
+cargo run --release --bin asset3d-pathtrace -- `
+  glTF-Sample-Assets\Models\ScatteringSkull\glTF\ScatteringSkull.gltf `
+  --out skull.pathtrace.png --width 512 --height 512 --samples 512 --bounces 24
+```
+
+- BVH + 蒙特卡洛路径追踪；体积内按自由程采样，Henyey-Greenstein 相函数、Fresnel 边界、Beer-Lambert 吸收。
+- 对 `KHR_materials_scatter` 材质生成真正的多次散射 BSSRDF 参考图，不再走 4 层屏幕剥离。
+- 当前离线器使用节点的绑定变换和材质因子（base/scatter/attenuation/IOR），**不采样贴图、不播放蒙皮/动画**；它是材质参考渲染器，不是完整离线动画渲染器。
+- 512×512 / 512 spp / 24 bounces 的 ScatteringSkull 约 36 秒（本机 CPU）。
+
+![ScatteringSkull 路径追踪 BSSRDF](docs/images/scattering-skull-pathtrace.png)
+
 - 播放列表按动画名合并 TRS / morph / pointer 三份数组；`N` 键在全部动画间循环，不再只认第一条。
 - 静态 `KHR_texture_transform` 也写进 AIR 并由着色器逐槽位应用，所以带 UV 变换的材质在源文件与回读 AIR 两侧一致。
 - 已知边界：只切灯光可见性的动画（`LightVisibility`）在固定方向光视口里没有像素变化；被不透明玻璃遮住的秒针（`ChronographWatch`）与镜头外的城市小物体（`VirtualCity`）同理——动画数据和时间轴都在，缺的是对应材质/取景能力。

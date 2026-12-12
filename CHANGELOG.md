@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：离线 CPU 路径追踪 BSSRDF
+
+- 新 CLI `asset3d-pathtrace <asset> --out <png> [--samples N] [--bounces N] [--width N] [--height N]`。
+- CPU BVH + 蒙特卡洛路径追踪；`KHR_materials_scatter` 材质按闭合体积做随机游走（自由程采样 + Henyey-Greenstein 相函数 + Fresnel 边界 + Beer-Lambert 吸收），得到多次散射 BSSRDF 参考图。
+- 支持节点 TRS 的绑定姿态，不采样贴图/不播放蒙皮动画；定位是材质参考渲染器。
+- 实测 ScatteringSkull 512×512 / 512 spp / 24 bounces 约 36 秒；生成 `skull.pathtrace.png`。参考图：[scattering-skull-pathtrace.png](docs/images/scattering-skull-pathtrace.png)。
+
 ### 改进：ScatteringSkull 完整透射/体积/散射预览
 
 - 根因：`ScatteringSkull` 的材质同时有 `transmission=1`、`thickness=0.2` 和 `KHR_materials_scatter`；旧逻辑把所有带厚度的透射材质都当「纯折射空气」画，头骨完全变成背景采样，看起来像空场景。

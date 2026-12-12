@@ -14,6 +14,7 @@ pub mod fbx;
 pub mod gltf;
 pub mod hair;
 pub mod parts;
+pub mod pathtrace;
 pub mod texmap;
 pub mod util;
 pub mod vrm;
