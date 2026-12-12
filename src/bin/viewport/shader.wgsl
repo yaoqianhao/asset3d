@@ -73,6 +73,8 @@ struct Material {
 // 扩散模糊后的散射颜色（scatter composite 专用）。
 @group(3) @binding(2) var scatter_tex: texture_2d<f32>;
 @group(3) @binding(3) var scatter_sampler: sampler;
+// 深度剥离的上一层深度（R32Float，textureLoad）。
+@group(3) @binding(4) var prev_depth: texture_2d<f32>;
 
 struct VsIn {
     @location(0) pos: vec3<f32>,
@@ -306,8 +308,7 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
 
 /// 扩散预通道：只输出散射源颜色 + 覆盖掩码，不在这里做方向光。
 /// 模糊在 gfx.rs 的 4 个 pass 里完成，方向光/高光留到合成阶段。
-@fragment
-fn fs_scatter_source(in: VsOut) -> @location(0) vec4<f32> {
+fn scatter_source_color(in: VsOut) -> vec3<f32> {
     let uv_base = transform_uv(in.uv, 0u);
     var albedo = m.base_color.rgb;
     if (m.flags.x > 0.5) {
@@ -341,7 +342,32 @@ fn fs_scatter_source(in: VsOut) -> @location(0) vec4<f32> {
         let optical = thickness_world / max(m.volume2.z, 1e-4) * 0.05;
         attenuation = exp(-optical * (vec3<f32>(1.0) - m.attenuation_color.rgb));
     }
-    return vec4<f32>(base * attenuation * ao, 1.0);
+    return base * attenuation * ao;
+}
+
+@fragment
+fn fs_scatter_source(in: VsOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(scatter_source_color(in), 1.0);
+}
+
+struct PeelOut {
+    @location(0) color: vec4<f32>,
+    @location(1) depth: vec4<f32>,
+};
+
+/// 单层深度剥离：`prev_depth` 是上一层的深度（第一层绑 1.0）。
+/// 丢弃 <= prev 的片元后，深度测试会选出下一层最近表面。
+@fragment
+fn fs_scatter_peel(in: VsOut) -> PeelOut {
+    let depth = in.clip.z / max(in.clip.w, 1e-6);
+    let prev = textureLoad(prev_depth, vec2<i32>(in.clip.xy), 0).r;
+    if (depth <= prev + 1e-6) {
+        discard;
+    }
+    var out: PeelOut;
+    out.color = vec4<f32>(scatter_source_color(in), 1.0);
+    out.depth = vec4<f32>(depth, 0.0, 0.0, 1.0);
+    return out;
 }
 
 /// 扩散合成：把模糊后的散射颜色按几何光照叠回画面，并加上 Fresnel 高光/相干透射。

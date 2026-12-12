@@ -52,6 +52,7 @@ const OVERLAY_SHADER: &str = include_str!("overlay.wgsl");
 /// GUI 覆盖层着色器：把 GDI 画好的整屏位图贴回去（见 `ui.wgsl`）。
 const UI_SHADER: &str = include_str!("ui.wgsl");
 const BLUR_SHADER: &str = include_str!("blur.wgsl");
+const INTEGRATE_SHADER: &str = include_str!("integrate.wgsl");
 
 /// 骨骼线框的颜色：父端偏深、子端偏亮，一条线自带方向感。
 const BONE_COLOR_FROM: [f32; 3] = [1.0, 0.52, 0.16];
@@ -81,6 +82,8 @@ struct Uniforms {
 /// 逐分区的材质参数。16 字节对齐（`vec4`）是 uniform 布局的硬要求，
 /// 所以哪怕只有一个 `baseColor` 也用 4 个 f32。
 const SCATTER_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+const SCATTER_LAYERS: usize = 4;
+const SCATTER_DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R32Float;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -262,12 +265,24 @@ pub struct Gfx {
     transmission_pipeline: wgpu::RenderPipeline,
     /// 透射/散射材质的深度预通道：只写深度，保证颜色阶段每个像素只画最近的一层。
     transmission_depth_pipeline: wgpu::RenderPipeline,
-    /// 散射扩散链：源颜色/掩码 -> 两次可分离模糊 -> 合成。
-    scatter_source_pipeline: wgpu::RenderPipeline,
+    /// 深度剥离 + 扩散：每层颜色/深度，积分后再做可分离模糊。
+    peel_pipeline: wgpu::RenderPipeline,
+    peel_depth_layout: wgpu::BindGroupLayout,
+    peel_prev_binds: Vec<wgpu::BindGroup>,
+    peel_colors: Vec<wgpu::Texture>,
+    peel_color_views: Vec<wgpu::TextureView>,
+    peel_depths: Vec<wgpu::Texture>,
+    peel_depth_views: Vec<wgpu::TextureView>,
+    peel_target_depth: wgpu::Texture,
+    peel_target_depth_view: wgpu::TextureView,
+    peel_zero_depth: wgpu::Texture,
+    integrate_pipeline: wgpu::RenderPipeline,
+    integrate_layout: wgpu::BindGroupLayout,
+    integrate_bind: wgpu::BindGroup,
+    integrated: wgpu::Texture,
+    integrated_view: wgpu::TextureView,
     scatter_composite_pipeline: wgpu::RenderPipeline,
     blur_pipeline: wgpu::RenderPipeline,
-    scatter_source: wgpu::Texture,
-    scatter_source_view: wgpu::TextureView,
     scatter_a: wgpu::Texture,
     scatter_a_view: wgpu::TextureView,
     scatter_b: wgpu::Texture,
@@ -1091,81 +1106,6 @@ impl Gfx {
             cache: None,
         });
 
-        let scatter_source_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("asset3d-viewport-scatter-source-layout"),
-            bind_group_layouts: &[&bind_group_layout, &material_layout, &bone_layout],
-            push_constant_ranges: &[],
-        });
-        let scatter_source_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("asset3d-viewport-scatter-source-pipeline"),
-            layout: Some(&scatter_source_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: "vs_main",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<Vertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x3,
-                            offset: 12,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 24,
-                            shader_location: 2,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Uint16x4,
-                            offset: 32,
-                            shader_location: 3,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 40,
-                            shader_location: 4,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: "fs_scatter_source",
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: SCATTER_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: true,
-                depth_compare: wgpu::CompareFunction::LessEqual,
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
-        });
-
         let composite_layout = create_composite_layout(&device);
         let scatter_composite_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1249,6 +1189,131 @@ impl Gfx {
                 cache: None,
             });
 
+        let peel_depth_layout = create_peel_depth_layout(&device);
+        let peel_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("asset3d-viewport-peel-layout"),
+            bind_group_layouts: &[
+                &bind_group_layout,
+                &material_layout,
+                &bone_layout,
+                &peel_depth_layout,
+            ],
+            push_constant_ranges: &[],
+        });
+        let peel_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("asset3d-viewport-peel-pipeline"),
+            layout: Some(&peel_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x3,
+                            offset: 12,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 24,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint16x4,
+                            offset: 32,
+                            shader_location: 3,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 40,
+                            shader_location: 4,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_scatter_peel",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[
+                    Some(wgpu::ColorTargetState {
+                        format: SCATTER_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: SCATTER_DEPTH_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                ],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let integrate_layout = create_integrate_layout(&device);
+        let integrate_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("asset3d-viewport-integrate-shader"),
+            source: wgpu::ShaderSource::Wgsl(INTEGRATE_SHADER.into()),
+        });
+        let integrate_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("asset3d-viewport-integrate-pipeline-layout"),
+                bind_group_layouts: &[&integrate_layout],
+                push_constant_ranges: &[],
+            });
+        let integrate_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("asset3d-viewport-integrate-pipeline"),
+            layout: Some(&integrate_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &integrate_shader,
+                entry_point: "vs_full",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &integrate_shader,
+                entry_point: "fs_integrate",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: SCATTER_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let grid = reference_grid();
         // 场景侧的顶点是 32 字节的 `Vertex`（带 UV），地板只留位置 + 颜色。
         let packed: Vec<GridVertex> = grid
@@ -1268,12 +1333,93 @@ impl Gfx {
 
         let depth = create_depth(&device, &config);
 
-        let (scatter_source, scatter_source_view) =
-            create_scatter_target(&device, &config, "asset3d-viewport-scatter-source");
+        let (integrated, integrated_view) =
+            create_scatter_target(&device, &config, "asset3d-viewport-scatter-integrated");
         let (scatter_a, scatter_a_view) =
             create_scatter_target(&device, &config, "asset3d-viewport-scatter-a");
         let (scatter_b, scatter_b_view) =
             create_scatter_target(&device, &config, "asset3d-viewport-scatter-b");
+        let (peel_target_depth, peel_target_depth_view) =
+            create_render_target(&device, &config, "asset3d-viewport-peel-depth", DEPTH_FORMAT);
+        let zero_depth = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("asset3d-viewport-peel-zero-depth"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SCATTER_DEPTH_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &zero_depth,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytemuck::bytes_of(&1.0f32),
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let zero_depth_view = zero_depth.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut peel_colors = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_color_views = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_depths = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_depth_views = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_prev_binds = Vec::with_capacity(SCATTER_LAYERS);
+        for index in 0..SCATTER_LAYERS {
+            let (color, color_view) = create_render_target(
+                &device,
+                &config,
+                "asset3d-viewport-peel-color",
+                SCATTER_FORMAT,
+            );
+            let (depth_value, depth_view) = create_render_target(
+                &device,
+                &config,
+                "asset3d-viewport-peel-layer-depth",
+                SCATTER_DEPTH_FORMAT,
+            );
+            let previous = if index == 0 {
+                &zero_depth_view
+            } else {
+                &peel_depth_views[index - 1]
+            };
+            let prev_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("asset3d-viewport-peel-prev-bind"),
+                layout: &peel_depth_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(previous),
+                }],
+            });
+            peel_colors.push(color);
+            peel_color_views.push(color_view);
+            peel_depths.push(depth_value);
+            peel_depth_views.push(depth_view);
+            peel_prev_binds.push(prev_bind);
+        }
+        let integrate_bind = create_integrate_bind(
+            &device,
+            &integrate_layout,
+            &peel_color_views,
+            &peel_depth_views,
+            &scene_sampler,
+        );
+
         let width = config.width.max(1) as f32;
         let height = config.height.max(1) as f32;
         let mut blur_params = Vec::with_capacity(4);
@@ -1296,13 +1442,13 @@ impl Gfx {
                 }),
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             });
-            // 0: source -> A, 1: A -> B, 2: B -> A, 3: A -> B
+            // 0: integrated -> A, 1: A -> B, 2: B -> A, 3: A -> B
             let color = if index == 1 || index == 3 {
                 &scatter_a_view
             } else if index == 2 {
                 &scatter_b_view
             } else {
-                &scatter_source_view
+                &integrated_view
             };
             let bind = create_scatter_blur_bind(
                 &device,
@@ -1317,7 +1463,7 @@ impl Gfx {
         }
         let scatter_blur_binds: [wgpu::BindGroup; 4] = scatter_blur_binds
             .try_into()
-            .expect("四个模糊 pass 的 bind group");
+            .expect("四个模糊 bind group");
         let blur_params: [wgpu::Buffer; 4] =
             blur_params.try_into().expect("四个模糊参数缓冲");
         let composite_bind = create_composite_bind(
@@ -1351,11 +1497,23 @@ impl Gfx {
             scene_sampler,
             transmission_pipeline,
             transmission_depth_pipeline,
-            scatter_source_pipeline,
+            peel_pipeline,
+            peel_depth_layout,
+            peel_prev_binds,
+            peel_colors,
+            peel_color_views,
+            peel_depths,
+            peel_depth_views,
+            peel_target_depth,
+            peel_target_depth_view,
+            peel_zero_depth: zero_depth,
+            integrate_pipeline,
+            integrate_layout,
+            integrate_bind,
+            integrated,
+            integrated_view,
             scatter_composite_pipeline,
             blur_pipeline,
-            scatter_source,
-            scatter_source_view,
             scatter_a,
             scatter_a_view,
             scatter_b,
@@ -1955,18 +2113,79 @@ impl Gfx {
             &self.scene_sampler,
         );
 
-        let (source, source_view) =
-            create_scatter_target(&self.device, &self.config, "asset3d-viewport-scatter-source");
+        let (integrated, integrated_view) =
+            create_scatter_target(&self.device, &self.config, "asset3d-viewport-scatter-integrated");
         let (a, a_view) =
             create_scatter_target(&self.device, &self.config, "asset3d-viewport-scatter-a");
         let (b, b_view) =
             create_scatter_target(&self.device, &self.config, "asset3d-viewport-scatter-b");
-        self.scatter_source = source;
-        self.scatter_source_view = source_view;
+        self.integrated = integrated;
+        self.integrated_view = integrated_view;
         self.scatter_a = a;
         self.scatter_a_view = a_view;
         self.scatter_b = b;
         self.scatter_b_view = b_view;
+
+        let (peel_target_depth, peel_target_depth_view) = create_render_target(
+            &self.device,
+            &self.config,
+            "asset3d-viewport-peel-depth",
+            DEPTH_FORMAT,
+        );
+        self.peel_target_depth = peel_target_depth;
+        self.peel_target_depth_view = peel_target_depth_view;
+        let zero_view = self
+            .peel_zero_depth
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut peel_colors = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_color_views = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_depths = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_depth_views = Vec::with_capacity(SCATTER_LAYERS);
+        let mut peel_prev_binds = Vec::with_capacity(SCATTER_LAYERS);
+        for index in 0..SCATTER_LAYERS {
+            let (color, color_view) = create_render_target(
+                &self.device,
+                &self.config,
+                "asset3d-viewport-peel-color",
+                SCATTER_FORMAT,
+            );
+            let (depth_value, depth_view) = create_render_target(
+                &self.device,
+                &self.config,
+                "asset3d-viewport-peel-layer-depth",
+                SCATTER_DEPTH_FORMAT,
+            );
+            let previous = if index == 0 {
+                &zero_view
+            } else {
+                &peel_depth_views[index - 1]
+            };
+            peel_prev_binds.push(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("asset3d-viewport-peel-prev-bind"),
+                layout: &self.peel_depth_layout,
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::TextureView(previous),
+                }],
+            }));
+            peel_colors.push(color);
+            peel_color_views.push(color_view);
+            peel_depths.push(depth_value);
+            peel_depth_views.push(depth_view);
+        }
+        self.integrate_bind = create_integrate_bind(
+            &self.device,
+            &self.integrate_layout,
+            &peel_color_views,
+            &peel_depth_views,
+            &self.scene_sampler,
+        );
+        self.peel_colors = peel_colors;
+        self.peel_color_views = peel_color_views;
+        self.peel_depths = peel_depths;
+        self.peel_depth_views = peel_depth_views;
+        self.peel_prev_binds = peel_prev_binds;
+
         let width = self.config.width.max(1) as f32;
         let height = self.config.height.max(1) as f32;
         let values = [
@@ -1988,7 +2207,7 @@ impl Gfx {
                 }),
             );
             let color = if bind_index == 0 {
-                &self.scatter_source_view
+                &self.integrated_view
             } else if bind_index == 1 || bind_index == 3 {
                 &self.scatter_a_view
             } else {
@@ -2172,45 +2391,54 @@ impl Gfx {
                 }
             }
         }
-        // 散射源颜色/掩码预通道：只画 scatter 材质；模糊在下面 4 个 pass。
+        // 4 层深度剥离：每层把“上一层之后最近的一层”画进独立颜色/深度目标。
+        if self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.parts.iter().any(|part| part.scatter))
         {
-            let has_scatter = self
-                .scene
-                .as_ref()
-                .is_some_and(|scene| scene.parts.iter().any(|part| part.scatter));
-            if has_scatter {
+            for layer in 0..SCATTER_LAYERS {
                 let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("asset3d-viewport-scatter-source-pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: &self.scatter_source_view,
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(wgpu::Color {
-                                r: 0.0,
-                                g: 0.0,
-                                b: 0.0,
-                                a: 0.0,
-                            }),
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: self.depth.as_ref().map(|depth| {
-                        wgpu::RenderPassDepthStencilAttachment {
-                            view: depth,
-                            depth_ops: Some(wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
+                    label: Some("asset3d-viewport-scatter-peel-pass"),
+                    color_attachments: &[
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.peel_color_views[layer],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color {
+                                    r: 0.0,
+                                    g: 0.0,
+                                    b: 0.0,
+                                    a: 0.0,
+                                }),
                                 store: wgpu::StoreOp::Store,
-                            }),
-                            stencil_ops: None,
-                        }
+                            },
+                        }),
+                        Some(wgpu::RenderPassColorAttachment {
+                            view: &self.peel_depth_views[layer],
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                store: wgpu::StoreOp::Store,
+                            },
+                        }),
+                    ],
+                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                        view: &self.peel_target_depth_view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
                     }),
                     timestamp_writes: None,
                     occlusion_query_set: None,
                 });
                 if let Some(scene) = &self.scene {
-                    pass.set_pipeline(&self.scatter_source_pipeline);
+                    pass.set_pipeline(&self.peel_pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.set_bind_group(2, &scene.bones, &[]);
+                    pass.set_bind_group(3, &self.peel_prev_binds[layer], &[]);
                     pass.set_vertex_buffer(0, scene.vertices.slice(..));
                     pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
                     for part in &scene.parts {
@@ -2233,8 +2461,27 @@ impl Gfx {
                     }
                 }
             }
+
+            // 4 层颜色/深度 -> 单张散射颜色（厚体衰减 + 多层加权）。
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("asset3d-viewport-scatter-integrate-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.integrated_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            pass.set_pipeline(&self.integrate_pipeline);
+            pass.set_bind_group(0, &self.integrate_bind, &[]);
+            pass.draw(0..3, 0..1);
         }
-        // 4 个可分离模糊 pass：source -> A -> B -> A -> B，两个尺度。
+        // 4 个可分离模糊 pass：integrated -> A -> B -> A -> B，两个尺度。
         if self
             .scene
             .as_ref()
@@ -2620,10 +2867,11 @@ fn create_solid_texture(
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn create_scatter_target(
+fn create_render_target(
     device: &wgpu::Device,
     config: &wgpu::SurfaceConfiguration,
     label: &str,
+    format: wgpu::TextureFormat,
 ) -> (wgpu::Texture, wgpu::TextureView) {
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some(label),
@@ -2635,12 +2883,20 @@ fn create_scatter_target(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: SCATTER_FORMAT,
+        format,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
     let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
     (texture, view)
+}
+
+fn create_scatter_target(
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+    label: &str,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    create_render_target(device, config, label, SCATTER_FORMAT)
 }
 
 fn create_scatter_blur_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
@@ -2716,6 +2972,93 @@ fn create_scatter_blur_bind(
                 resource: params.as_entire_binding(),
             },
         ],
+    })
+}
+
+fn create_peel_depth_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("asset3d-viewport-peel-depth-layout"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 4,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        }],
+    })
+}
+
+fn create_integrate_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
+    let mut entries = Vec::with_capacity(9);
+    // 4 层颜色
+    for binding in 0..4 {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+    }
+    // 4 层深度
+    for binding in 4..8 {
+        entries.push(wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        });
+    }
+    entries.push(wgpu::BindGroupLayoutEntry {
+        binding: 8,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    });
+    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("asset3d-viewport-integrate-layout"),
+        entries: &entries,
+    })
+}
+
+fn create_integrate_bind(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    colors: &[wgpu::TextureView],
+    depths: &[wgpu::TextureView],
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    let mut entries: Vec<wgpu::BindGroupEntry> = Vec::with_capacity(9);
+    for (index, view) in colors.iter().take(4).enumerate() {
+        entries.push(wgpu::BindGroupEntry {
+            binding: index as u32,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+    }
+    for (index, view) in depths.iter().take(4).enumerate() {
+        entries.push(wgpu::BindGroupEntry {
+            binding: 4 + index as u32,
+            resource: wgpu::BindingResource::TextureView(view),
+        });
+    }
+    entries.push(wgpu::BindGroupEntry {
+        binding: 8,
+        resource: wgpu::BindingResource::Sampler(sampler),
+    });
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("asset3d-viewport-integrate-bind"),
+        layout,
+        entries: &entries,
     })
 }
 
