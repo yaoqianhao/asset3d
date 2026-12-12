@@ -23,6 +23,9 @@ pub struct RenderOptions {
     pub denoise: bool,
     pub env: Option<std::path::PathBuf>,
     pub env_intensity: f32,
+    pub adaptive: bool,
+    pub adaptive_threshold: f32,
+    pub voxel_resolution: u32,
 }
 
 impl Default for RenderOptions {
@@ -37,6 +40,9 @@ impl Default for RenderOptions {
             denoise: true,
             env: None,
             env_intensity: 1.0,
+            adaptive: true,
+            adaptive_threshold: 0.02,
+            voxel_resolution: 48,
         }
     }
 }
@@ -261,6 +267,21 @@ impl Environment {
         self.pixels[y * self.width as usize + x] * self.intensity
     }
 
+    fn pdf(&self, dir: Vec3) -> f32 {
+        let u = dir.x.atan2(dir.z) / std::f32::consts::TAU + 0.5;
+        let v = dir.y.clamp(-1.0, 1.0).acos() / std::f32::consts::PI;
+        let x = ((u * self.width as f32) as i32).rem_euclid(self.width as i32) as usize;
+        let y = (v * self.height as f32).clamp(0.0, self.height as f32 - 1.0) as usize;
+        let pixel = self.pixels[y * self.width as usize + x];
+        let luminance = pixel.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        let pixel_pdf = (luminance / self.total).max(1e-8);
+        let theta = (v * std::f32::consts::PI).max(1e-4);
+        let solid_angle = (std::f32::consts::TAU / self.width as f32)
+            * (std::f32::consts::PI / self.height as f32)
+            * theta.sin().max(1e-4);
+        pixel_pdf / solid_angle
+    }
+
     /// 按亮度 CDF 采样方向；返回（方向、辐射、立体角 pdf）。
     fn sample(&self, rng: &mut Rng) -> (Vec3, Vec3, f32) {
         let target = rng.f32() * self.total;
@@ -322,12 +343,89 @@ impl TraceMaterial {
     }
 }
 
+/// 预计算的三维密度场：构建期填充一次，路径追踪时三线性插值。
+/// 这不是逐路径噪声；场本身可以来自程序噪声、扫掠体素或外部密度数据。
+struct VoxelField {
+    dims: [usize; 3],
+    min: Vec3,
+    max: Vec3,
+    data: Vec<f32>,
+}
+
+impl VoxelField {
+    fn generate(bounds_min: Vec3, bounds_max: Vec3, resolution: u32, seed: u64) -> Self {
+        let resolution = resolution.clamp(8, 128) as usize;
+        let dims = [resolution, resolution, resolution];
+        let min = bounds_min - Vec3::splat(0.01);
+        let max = bounds_max + Vec3::splat(0.01);
+        let extent = (max - min).max(Vec3::splat(1e-4));
+        let mut data = Vec::with_capacity(dims[0] * dims[1] * dims[2]);
+        for z in 0..dims[2] {
+            for y in 0..dims[1] {
+                for x in 0..dims[0] {
+                    let p = Vec3::new(
+                        x as f32 / (dims[0] - 1) as f32,
+                        y as f32 / (dims[1] - 1) as f32,
+                        z as f32 / (dims[2] - 1) as f32,
+                    );
+                    // 多倍频 + 低频团块，模拟骨松质/磨砂玻璃的不均匀密度。
+                    let n = density_noise(p * Vec3::new(9.0, 9.0, 9.0) + Vec3::splat(seed as f32 * 0.001));
+                    let coarse = density_noise(p * Vec3::new(2.5, 2.5, 2.5));
+                    data.push((n * 0.65 + coarse * 0.35).clamp(0.0, 1.0));
+                }
+            }
+        }
+        let _ = extent;
+        Self {
+            dims,
+            min,
+            max,
+            data,
+        }
+    }
+
+    fn sample(&self, p: Vec3) -> f32 {
+        let local = (p - self.min) / (self.max - self.min).max(Vec3::splat(1e-6));
+        if local.x < 0.0 || local.y < 0.0 || local.z < 0.0
+            || local.x > 1.0 || local.y > 1.0 || local.z > 1.0
+        {
+            return 0.5;
+        }
+        let coord = local
+            * Vec3::new(
+                (self.dims[0] - 1) as f32,
+                (self.dims[1] - 1) as f32,
+                (self.dims[2] - 1) as f32,
+            );
+        let x0 = coord.x.floor() as usize;
+        let y0 = coord.y.floor() as usize;
+        let z0 = coord.z.floor() as usize;
+        let x1 = (x0 + 1).min(self.dims[0] - 1);
+        let y1 = (y0 + 1).min(self.dims[1] - 1);
+        let z1 = (z0 + 1).min(self.dims[2] - 1);
+        let fx = coord.x - x0 as f32;
+        let fy = coord.y - y0 as f32;
+        let fz = coord.z - z0 as f32;
+        let at = |x: usize, y: usize, z: usize| {
+            self.data[(z * self.dims[1] + y) * self.dims[0] + x]
+        };
+        let c00 = at(x0, y0, z0) * (1.0 - fx) + at(x1, y0, z0) * fx;
+        let c10 = at(x0, y1, z0) * (1.0 - fx) + at(x1, y1, z0) * fx;
+        let c01 = at(x0, y0, z1) * (1.0 - fx) + at(x1, y0, z1) * fx;
+        let c11 = at(x0, y1, z1) * (1.0 - fx) + at(x1, y1, z1) * fx;
+        let c0 = c00 * (1.0 - fy) + c10 * fy;
+        let c1 = c01 * (1.0 - fy) + c11 * fy;
+        c0 * (1.0 - fz) + c1 * fz
+    }
+}
+
 struct Scene {
     triangles: Vec<Triangle>,
     nodes: Vec<BvhNode>,
     order: Vec<u32>,
     materials: Vec<TraceMaterial>,
     textures: Vec<Option<Texture>>,
+    voxel: VoxelField,
     min: Vec3,
     max: Vec3,
 }
@@ -446,7 +544,7 @@ fn node_world(index: usize, doc: &AirDoc, cache: &mut Vec<Option<Mat4>>) -> Mat4
     world
 }
 
-fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
+fn build_scene(doc: &AirDoc, voxel_resolution: u32, seed: u64) -> Result<Scene, String> {
     let mut world_cache = vec![None; doc.nodes.len()];
     let mut triangles = Vec::new();
     let mut bounds = Aabb::empty();
@@ -552,12 +650,14 @@ fn build_scene(doc: &AirDoc) -> Result<Scene, String> {
     let mut indices: Vec<u32> = (0..triangles.len() as u32).collect();
     build_bvh_with_order(&triangles, &mut indices, &mut order, &mut nodes);
 
+    let voxel = VoxelField::generate(bounds.min, bounds.max, voxel_resolution, seed);
     Ok(Scene {
         triangles,
         nodes,
         order,
         materials,
         textures,
+        voxel,
         min: bounds.min,
         max: bounds.max,
     })
@@ -845,6 +945,8 @@ fn trace(
     let mut inside = false;
     let mut medium: Option<usize> = None;
     let mut volume_scale = 1.0f32;
+    // 上一次 BSDF/相函数采样的 pdf，用于环境贴图的 MIS 权重。
+    let mut last_bsdf_pdf: Option<f32> = None;
 
     for bounce in 0..bounces {
         if inside {
@@ -868,7 +970,7 @@ fn trace(
                 }
                 let p = ray.origin + ray.dir * traveled;
                 let modulation =
-                    1.0 + density_amount * (density_noise(p * 18.0) * 2.0 - 1.0);
+                    1.0 + density_amount * (scene.voxel.sample(p) * 2.0 - 1.0);
                 let local_sigma = (sigma_base * modulation).max(0.0);
                 if rng.f32() < (local_sigma / sigma_max).min(1.0) {
                     scattered_at = Some(p);
@@ -885,12 +987,14 @@ fn trace(
                     let (dir, incoming, pdf) = environment.sample(rng);
                     let env_phase = hg_phase(ray.dir.dot(dir), material.g);
                     if pdf > 1e-6 {
+                        let weight = (pdf * pdf) / (pdf * pdf + env_phase * env_phase);
                         radiance += throughput
                             * material.scatter
                             * incoming
                             * env_phase
                             / pdf
-                            * 0.35;
+                            * 0.35
+                            * weight;
                     }
                 }
                 if bounce >= 3 {
@@ -902,6 +1006,7 @@ fn trace(
                 }
                 throughput *= material.scatter;
                 ray.dir = sample_hg(ray.dir, material.g, rng);
+                last_bsdf_pdf = Some(phase.max(1e-6));
                 ray.origin = p;
                 continue;
             }
@@ -930,10 +1035,18 @@ fn trace(
         }
 
         let Some(hit) = scene.hit(&ray, 1e-4, f32::INFINITY) else {
-            radiance += throughput
-                * environment
-                    .map(|env| env.radiance(ray.dir))
-                    .unwrap_or(Vec3::splat(0.02));
+            if let Some(environment) = environment {
+                let pdf_light = environment.pdf(ray.dir).max(1e-8);
+                let pdf_bsdf = last_bsdf_pdf.unwrap_or(pdf_light);
+                let weight = if last_bsdf_pdf.is_some() {
+                    (pdf_bsdf * pdf_bsdf) / (pdf_bsdf * pdf_bsdf + pdf_light * pdf_light)
+                } else {
+                    1.0
+                };
+                radiance += throughput * environment.radiance(ray.dir) * weight;
+            } else {
+                radiance += throughput * Vec3::splat(0.02);
+            }
             break;
         };
         let material = &scene.materials[hit.material.min(scene.materials.len() - 1)];
@@ -974,7 +1087,14 @@ fn trace(
                     dir,
                 };
                 if !scene.occluded(&shadow, 1e-4, f32::INFINITY) {
-                    radiance += throughput * albedo * incoming * cos / (pdf * std::f32::consts::PI);
+                    let pdf_bsdf = cos / std::f32::consts::PI;
+                    let weight = (pdf * pdf) / (pdf * pdf + pdf_bsdf * pdf_bsdf);
+                    radiance += throughput
+                        * albedo
+                        * incoming
+                        * cos
+                        / (pdf * std::f32::consts::PI)
+                        * weight;
                 }
             }
         }
@@ -993,6 +1113,7 @@ fn trace(
         radiance += throughput * material.emissive;
 
         let new_dir = sample_cosine(n_face, rng);
+        last_bsdf_pdf = Some(new_dir.dot(n_face).max(0.0) / std::f32::consts::PI);
         throughput *= albedo;
         ray.origin = hit.p + n_face * 1e-5;
         ray.dir = new_dir;
@@ -1013,25 +1134,59 @@ fn render_band(
     seed: u64,
     density: f32,
     environment: Option<&Environment>,
+    adaptive: bool,
+    adaptive_threshold: f32,
     y0: u32,
     y1: u32,
 ) -> Vec<Vec3> {
-    let mut out = vec![Vec3::ZERO; ((y1 - y0) * width) as usize];
-    for y in y0..y1 {
-        for x in 0..width {
-            let mut sum = Vec3::ZERO;
-            for sample in 0..samples {
+    let count = ((y1 - y0) * width) as usize;
+    let mut sum = vec![Vec3::ZERO; count];
+    let mut sum_sq = vec![Vec3::ZERO; count];
+    let mut counts = vec![0u32; count];
+    let mut done = vec![false; count];
+    for sample in 0..samples {
+        for y in y0..y1 {
+            for x in 0..width {
+                let index = ((y - y0) * width + x) as usize;
+                if done[index] {
+                    continue;
+                }
                 let mut rng = Rng::new(
-                    seed ^ (x as u64 * 73856093) ^ (y as u64 * 19349663) ^ (sample as u64 * 83492791),
+                    seed ^ (x as u64 * 73856093)
+                        ^ (y as u64 * 19349663)
+                        ^ (sample as u64 * 83492791),
                 );
                 let jx = x as f32 + rng.f32();
                 let jy = y as f32 + rng.f32();
                 let channel = (rng.next() % 3) as usize;
                 let ray = camera.ray(jx, jy, width, height);
-                sum += trace(scene, ray, &mut rng, bounces, channel, density, environment) * 3.0;
+                let value =
+                    trace(scene, ray, &mut rng, bounces, channel, density, environment) * 3.0;
+                sum[index] += value;
+                sum_sq[index] += value * value;
+                counts[index] += 1;
+
+                if adaptive && counts[index] >= 8 && sample % 4 == 3 {
+                    let n = counts[index] as f32;
+                    let mean = sum[index] / n;
+                    let variance = (sum_sq[index] / n - mean * mean).max(Vec3::ZERO);
+                    let scaled = variance / n;
+                    let error = Vec3::new(scaled.x.sqrt(), scaled.y.sqrt(), scaled.z.sqrt());
+                    let relative = error.max_element() / mean.max_element().max(1e-4);
+                    if relative < adaptive_threshold && mean.max_element() > 1e-4 {
+                        done[index] = true;
+                    }
+                }
             }
-            out[((y - y0) * width + x) as usize] = sum / samples as f32;
         }
+        if done.iter().all(|done| *done) {
+            break;
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for index in 0..count {
+        let n = counts[index].max(1) as f32;
+        out.push(sum[index] / n);
     }
     out
 }
@@ -1073,6 +1228,40 @@ fn denoise(input: &[Vec3], width: u32, height: u32) -> Vec<Vec3> {
     output
 }
 
+fn write_output(out: &Path, colors: &[Vec3], width: u32, height: u32) -> Result<(), String> {
+    let extension = out
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension == "exr" || extension == "hdr" {
+        // 保留线性 HDR：EXR 用 f32 RGB，HDR 用 Radiance RGBE。
+        let mut data = Vec::with_capacity(colors.len() * 3);
+        for color in colors {
+            data.push(color.x.max(0.0));
+            data.push(color.y.max(0.0));
+            data.push(color.z.max(0.0));
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&data);
+        image::save_buffer(out, bytes, width, height, image::ColorType::Rgb32F)
+            .map_err(|error| format!("写 HDR 图失败：{error}"))?;
+        return Ok(());
+    }
+    let mut pixels = Vec::with_capacity((width * height * 4) as usize);
+    for color in colors {
+        pixels.extend_from_slice(&tone_map(*color));
+    }
+    image::save_buffer(
+        out,
+        &pixels,
+        width,
+        height,
+        image::ColorType::Rgba8,
+    )
+    .map_err(|error| format!("写 PNG 失败：{error}"))?;
+    Ok(())
+}
+
 fn tone_map(color: Vec3) -> [u8; 4] {
     let mapped = color.max(Vec3::ZERO);
     let mapped = mapped / (mapped + Vec3::ONE);
@@ -1092,7 +1281,7 @@ fn tone_map(color: Vec3) -> [u8; 4] {
 pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result<RenderReport, String> {
     let started = Instant::now();
     let doc = crate::export_core::import_doc(source)?;
-    let scene = build_scene(&doc)?;
+    let scene = build_scene(&doc, options.voxel_resolution, options.seed)?;
     let environment = options
         .env
         .as_deref()
@@ -1129,6 +1318,8 @@ pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result
                     options_ref.seed,
                     options_ref.density,
                     environment_ref,
+                    options_ref.adaptive,
+                    options_ref.adaptive_threshold,
                     y0,
                     y1,
                 )
@@ -1146,18 +1337,7 @@ pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result
     if options.denoise {
         colors = denoise(&colors, options.width, options.height);
     }
-    let mut pixels = Vec::with_capacity((options.width * options.height * 4) as usize);
-    for color in &colors {
-        pixels.extend_from_slice(&tone_map(*color));
-    }
-    image::save_buffer(
-        out,
-        &pixels,
-        options.width,
-        options.height,
-        image::ColorType::Rgba8,
-    )
-    .map_err(|error| format!("写 PNG 失败：{error}"))?;
+    write_output(out, &colors, options.width, options.height)?;
     Ok(RenderReport {
         path: out.display().to_string(),
         width: options.width,

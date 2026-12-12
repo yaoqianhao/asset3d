@@ -72,6 +72,22 @@ fn main() {
             "--no-denoise" => {
                 options.denoise = false;
             }
+            "--no-adaptive" => {
+                options.adaptive = false;
+            }
+            "--threshold" => {
+                index += 1;
+                if let Some(value) = args.get(index) {
+                    options.adaptive_threshold =
+                        value.parse().unwrap_or(options.adaptive_threshold);
+                }
+            }
+            "--voxel-res" => {
+                index += 1;
+                if let Some(value) = args.get(index) {
+                    options.voxel_resolution = value.parse().unwrap_or(options.voxel_resolution);
+                }
+            }
             value if !value.starts_with("--") && asset.is_none() => {
                 asset = Some(PathBuf::from(value));
             }
@@ -95,12 +111,14 @@ fn main() {
         asset.with_file_name(format!("{stem}.pathtrace.png"))
     });
     eprintln!(
-        "path-trace: {}x{} / {} spp / {} bounces / density {:.2} / denoise {}",
+        "path-trace: {}x{} / {} spp / {} bounces / density {:.2} / voxel {} / adaptive {} / denoise {}",
         options.width,
         options.height,
         options.samples,
         options.bounces,
         options.density,
+        options.voxel_resolution,
+        options.adaptive,
         options.denoise
     );
     if let Some(env) = &options.env {
@@ -120,6 +138,6 @@ fn main() {
 
 fn print_usage() {
     eprintln!(
-        "用法：asset3d-pathtrace <asset> --out <png> [--samples N] [--bounces N] [--width N] [--height N] [--seed N] [--density 0..1] [--env env.hdr] [--env-intensity N] [--no-denoise]"
+        "用法：asset3d-pathtrace <asset> --out <png|exr> [--samples N] [--bounces N] [--width N] [--height N] [--seed N] [--density 0..1] [--voxel-res N] [--threshold N] [--no-adaptive] [--env env.hdr] [--env-intensity N] [--no-denoise]"
     );
 }
