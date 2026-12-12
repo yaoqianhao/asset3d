@@ -97,6 +97,7 @@ const ASSET_FILTER: &str = "3D 资产 (*.glb;*.gltf;*.vrm;*.fbx;*.air.bin;*.air.
 const AIR_BIN_FILTER: &str = "AIR 二进制 (*.air.bin)\0*.bin\0所有文件 (*.*)\0*.*\0";
 const AIR_JSON_FILTER: &str = "AIR JSON (*.air.json)\0*.json\0所有文件 (*.*)\0*.*\0";
 const LOADER_FILTER: &str = "Rust 加载器 (*.rs)\0*.rs\0所有文件 (*.*)\0*.*\0";
+const PATHTRACE_FILTER: &str = "离线渲染 (*.exr;*.png)\0*.exr;*.png\0OpenEXR (*.exr)\0*.exr\0PNG (*.png)\0*.png\0所有文件 (*.*)\0*.*\0";
 
 /// 进程形态。
 #[derive(Debug, PartialEq, Clone)]
@@ -127,6 +128,8 @@ enum UserEvent {
     },
     /// 无头导出自测的下一步：只有设了 `ASSET3D_GUI_SELFTEST` 才会被投递。
     SelfTest,
+    /// 后台离线路径追踪完成：成功时带输出路径。
+    OfflineRender(Result<PathBuf, String>),
 }
 
 /// 自测一共推几步：0 起步 → 6 次点击（三次开菜单 + 三次选菜单项/按钮）→ 收尾。
@@ -543,6 +546,7 @@ fn main() {
         tex_note: String::new(),
         status: String::new(),
         status_bad: false,
+        offline_busy: false,
         layout: None,
         hover: None,
         pressed: None,
@@ -749,6 +753,8 @@ struct ViewportApp {
     status: String,
     /// 状态条是不是错误态（配色不同）。
     status_bad: bool,
+    /// 离线路径追踪是否正在后台跑；避免重复点击排队。
+    offline_busy: bool,
     /// 上一屏的布局。鼠标事件用它做命中测试，和绘制读的是同一份矩形表。
     layout: Option<ui::Layout>,
     hover: Option<ui::Hit>,
@@ -959,6 +965,7 @@ impl ViewportApp {
         self.tex_note.clear();
         self.status.clear();
         self.status_bad = false;
+        self.offline_busy = false;
         self.ui_dirty = true;
         if let Some(window) = &self.window {
             window.set_title(TITLE_IDLE);
@@ -1368,6 +1375,7 @@ impl ViewportApp {
             // 把另一个动作文件的动作并进当前骨骼网格体（可反复点，逐个并入）。
             ui::ButtonId::MergeActions => self.open_merge_menu(),
             ui::ButtonId::Hair => self.bake_hair_current(),
+            ui::ButtonId::OfflineRender => self.offline_render(),
         }
     }
 
@@ -1474,6 +1482,58 @@ impl ViewportApp {
                 }
             }
         }
+    }
+
+    /// 后台跑离线 CPU 路径追踪：不阻塞 UI，完成后通过事件回主线程。
+    fn offline_render(&mut self) {
+        if self.offline_busy {
+            self.set_status("离线渲染已经在跑，等当前任务结束", true);
+            return;
+        }
+        if self.current.is_none() {
+            self.set_status("先导入一个资产，再做离线渲染", true);
+            return;
+        }
+        let (doc, report) = match self.display_doc() {
+            Ok(value) => value,
+            Err(error) => {
+                self.set_status(format!("离线渲染失败：{error}"), true);
+                return;
+            }
+        };
+        if let Some(error) = report.failed.first() {
+            self.set_status(format!("离线渲染失败：{error}"), true);
+            return;
+        }
+        let stem = self.export_stem();
+        let name = format!("{stem}.pathtrace.exr");
+        let Some(out) =
+            self.ask_export_path("离线渲染（PNG / EXR）", PATHTRACE_FILTER, "exr", &name)
+        else {
+            self.set_status("已取消离线渲染", false);
+            return;
+        };
+        let options = asset3d_core::pathtrace::RenderOptions {
+            width: 512,
+            height: 512,
+            samples: 256,
+            bounces: 16,
+            seed: 0x5EED_1234,
+            density: 0.45,
+            denoise: true,
+            env: None,
+            env_intensity: 1.0,
+            adaptive: true,
+            adaptive_threshold: 0.02,
+            voxel_resolution: 48,
+        };
+        let proxy = self.proxy.clone();
+        self.offline_busy = true;
+        self.set_status(format!("离线渲染中：{}", out.display()), false);
+        std::thread::spawn(move || {
+            let result = asset3d_core::pathtrace::render_doc(&doc, &out, &options).map(|_| out);
+            let _ = proxy.send_event(UserEvent::OfflineRender(result));
+        });
     }
 
     /// 导出引擎加载器 `.rs`（模板与插件侧同一份）。
@@ -4177,6 +4237,19 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                 }
             }
             UserEvent::SelfTest => self.selftest_step(),
+            UserEvent::OfflineRender(result) => {
+                self.offline_busy = false;
+                match result {
+                    Ok(path) => {
+                        eprintln!("asset3d-gui: 离线渲染完成 {}", path.display());
+                        self.set_status(format!("离线渲染完成：{}", path.display()), false);
+                    }
+                    Err(error) => {
+                        eprintln!("asset3d-gui: 离线渲染失败：{error}");
+                        self.set_status(format!("离线渲染失败：{error}"), true);
+                    }
+                }
+            }
         }
     }
 

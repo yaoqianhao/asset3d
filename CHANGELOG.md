@@ -23,6 +23,7 @@ AIGC:
 - CPU BVH + 蒙特卡洛路径追踪；`KHR_materials_scatter` 材质按闭合体积做随机游走（自由程采样 + Henyey-Greenstein 相函数 + Fresnel 边界 + Beer-Lambert 吸收），得到多次散射 BSSRDF 参考图。
 - 支持 baseColor / occlusion / thickness 纹理采样、预计算三维体素密度场（三线性插值 + delta tracking）、HDR 环境亮度 CDF 重要性采样与 MIS、RGB 通道光谱色散、逐像素自适应采样、HDR 双边去噪。
 - `--out *.exr` 写线性 HDR f32；`--env` 支持 `.hdr` / `.exr`；`--voxel-res` 控制密度场分辨率。
+- GUI 工具条新增 **离线渲染**：后台线程跑当前内存文档（保留贴图/隐藏网格），输出 `.exr` 或 `.png`，状态条回报完成路径，不阻塞视口。
 - 仍使用节点 TRS 的绑定姿态，不播放蒙皮/morph 动画；定位是材质参考渲染器。
 - 实测 ScatteringSkull 512×512 / 512 spp / 24 bounces 约 36 秒；生成 `skull.pathtrace.png`。参考图：[scattering-skull-pathtrace.png](docs/images/scattering-skull-pathtrace.png)。
 

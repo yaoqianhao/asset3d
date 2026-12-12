@@ -1279,9 +1279,15 @@ fn tone_map(color: Vec3) -> [u8; 4] {
 }
 
 pub fn render_file(source: &Path, out: &Path, options: &RenderOptions) -> Result<RenderReport, String> {
-    let started = Instant::now();
     let doc = crate::export_core::import_doc(source)?;
-    let scene = build_scene(&doc, options.voxel_resolution, options.seed)?;
+    render_doc(&doc, out, options)
+}
+
+/// 渲染一份**已经在内存里的** AIR。GUI 用它保留当前贴图/网格编辑，而不是
+/// 回头重读源文件。
+pub fn render_doc(doc: &AirDoc, out: &Path, options: &RenderOptions) -> Result<RenderReport, String> {
+    let started = Instant::now();
+    let scene = build_scene(doc, options.voxel_resolution, options.seed)?;
     let environment = options
         .env
         .as_deref()

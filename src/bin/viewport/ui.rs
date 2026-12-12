@@ -56,10 +56,12 @@ pub enum ButtonId {
     Hair,
     ExportAir,
     ExportLoader,
+    /// 离线 CPU 路径追踪渲染（PNG / EXR）。
+    OfflineRender,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 12] = [
+    pub const ALL: [ButtonId; 13] = [
         ButtonId::Import,
         ButtonId::Play,
         ButtonId::Loop,
@@ -72,6 +74,7 @@ impl ButtonId {
         ButtonId::Hair,
         ButtonId::ExportAir,
         ButtonId::ExportLoader,
+        ButtonId::OfflineRender,
     ];
 }
 
@@ -317,6 +320,7 @@ fn label_of(id: ButtonId, input: &LayoutInput) -> &'static str {
         ButtonId::Hair => "头发",
         ButtonId::ExportAir => "导出 AIR",
         ButtonId::ExportLoader => "导出 .rs",
+        ButtonId::OfflineRender => "离线渲染",
     }
 }
 
