@@ -1196,7 +1196,10 @@ impl Gfx {
                 bind,
                 mesh: part.mesh,
                 node: part.node,
+                // `KHR_materials_scatter` 还没有散射积分：按不透明材质降级，不能把它
+                // 当纯折射空气画，否则 ScatteringSkull 这类 transmission=1 的物体整块消失。
                 transmission: part.material.transmission > 0.01
+                    && part.material.scatter <= 1e-6
                     && (part.material.thickness > 0.0
                         || part.material.thickness_texture.is_some()),
             });

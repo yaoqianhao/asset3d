@@ -192,6 +192,7 @@ pub fn import(
     }
 
     let mut metallic_defaulted = 0usize;
+    let mut scatter_materials = 0usize;
     for (material_index, material) in g.array("materials").iter().enumerate() {
         let (built, defaulted) = build_material(
             &g,
@@ -242,14 +243,28 @@ pub fn import(
             volume.and_then(|ext| ext.get("thicknessTexture")),
             &texture_of_image,
         );
-        if transmission > 0.0 || thickness > 0.0 || thickness_texture.is_some() {
+        let scatter = extensions
+            .and_then(|ext| ext.pointer("/KHR_materials_scatter/scatterStrengthFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as f32;
+        if scatter > 0.0 {
+            scatter_materials += 1;
+        }
+        if transmission > 0.0 || thickness > 0.0 || thickness_texture.is_some() || scatter > 0.0 {
             doc.material_extensions.push(crate::air::AirMaterialExtension {
                 material: material_index as u32,
                 transmission,
                 thickness,
                 thickness_texture,
+                scatter,
             });
         }
+    }
+    if scatter_materials > 0 {
+        doc.note(format!(
+            "{scatter_materials} 个材质使用 KHR_materials_scatter；视口没有散射积分，按不透明材质降级预览（避免 transmission=1 的物体被当成纯折射空气而消失）"
+        ));
     }
     if metallic_defaulted > 0 {
         doc.note(format!(
@@ -2135,6 +2150,45 @@ mod tests {
         assert!(!visibility[0].visible);
     }
 
+    #[test]
+    fn scatter_material_is_preserved_and_flagged_in_issues() {
+        let source = json!({
+            "asset": { "version": "2.0" },
+            "materials": [{
+                "name": "subsurface_material",
+                "extensions": {
+                    "KHR_materials_transmission": { "transmissionFactor": 1.0 },
+                    "KHR_materials_volume": {
+                        "thicknessFactor": 0.2,
+                        "attenuationDistance": 0.016
+                    },
+                    "KHR_materials_scatter": {
+                        "scatterStrengthFactor": 1.0,
+                        "multiscatterColorFactor": [0.16, 0.52, 0.59]
+                    }
+                }
+            }],
+            "scenes": [{ "nodes": [] }]
+        });
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let mut doc = AirDoc::new("gltf", "ScatteringSkull.gltf");
+        import(&mut doc, &bytes, "ScatteringSkull.gltf", true, false, &mut |_| None)
+            .expect("最小 glTF 应能导入");
+        let extension = doc
+            .material_extensions
+            .iter()
+            .find(|extension| extension.material == 0)
+            .expect("材质扩展应保留");
+        assert_eq!(extension.transmission, 1.0);
+        assert_eq!(extension.thickness, 0.2);
+        assert_eq!(extension.scatter, 1.0);
+        assert!(
+            doc.issues.iter().any(|note| note.contains("KHR_materials_scatter")),
+            "应明确记录散射材质按不透明降级：{:?}",
+            doc.issues
+        );
+    }
+
     /// 造一个最小的 float VEC3 accessor 文档，`buffers` 只放一份 12 字节数据。
     fn doc_with_accessor(accessor: Value) -> Value {
         json!({
@@ -2219,7 +2273,7 @@ mod tests {
             build_material(&g, &json["materials"][0], 0, &map, &mut textures);
         assert!(!defaulted);
         assert_eq!(explicit.metallic, 1.0);
-        let (packed, defaulted) =
+        let (_packed, defaulted) =
             build_material(&g, &json["materials"][1], 1, &map, &mut textures);
         assert!(!defaulted, "有 ORM 贴图时贴图通道说了算");
         let (skin, defaulted) =

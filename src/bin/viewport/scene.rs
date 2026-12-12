@@ -93,6 +93,8 @@ pub struct Material {
     /// `KHR_materials_volume.thicknessFactor`。
     pub thickness: f32,
     pub thickness_texture: Option<Arc<TexImage>>,
+    /// `KHR_materials_scatter.scatterStrengthFactor`；非零时禁用纯折射路径。
+    pub scatter: f32,
     /// 每个贴图槽位的 `KHR_texture_transform`；animatable。
     pub uv: [UvTransform; UV_SLOT_COUNT],
 }
@@ -204,6 +206,7 @@ impl Material {
             transmission: 0.0,
             thickness: 0.0,
             thickness_texture: None,
+            scatter: 0.0,
             uv: [UvTransform::default(); UV_SLOT_COUNT],
         }
     }
@@ -1632,6 +1635,9 @@ fn material_of(
             .map(|extension| extension.thickness.max(0.0))
             .unwrap_or(0.0),
         thickness_texture,
+        scatter: extension
+            .map(|extension| extension.scatter.max(0.0))
+            .unwrap_or(0.0),
         uv,
     }
 }

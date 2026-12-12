@@ -17,6 +17,15 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：ScatteringSkull 等 `KHR_materials_scatter` 资产无法预览
+
+- 根因：`ScatteringSkull` 的材质同时有 `transmission=1`、`thickness=0.2` 和 `KHR_materials_scatter`；旧逻辑把所有带厚度的透射材质都当「纯折射空气」画，头骨完全变成背景采样，看起来像空场景。
+- `AirMaterialExtension` 新增 `scatter`（`scatterStrengthFactor`），导入时保留并在 `doc.issues` 里说明降级；视口对 `scatter > 0` 的材质按不透明材质预览，不再走屏幕空间折射。
+- 已重新导出验证：`ScatteringSkull` 可见；AIR 中仍保留 `transmission=1 / thickness=0.2 / scatter=1` 原始数据。
+- 单测 +1：散射材质字段保留 + 降级说明。
+- 修复前后截图：[before](docs/images/scattering-skull-before.png) / [after](docs/images/scattering-skull-after.png)。
+- 说明：这不是完整散射实现，材质颜色/透光仍按不透明 PBR 近似；后续若要物理正确的次表面散射需要专门的散射/厚度积分。
+
 ### 修复：合并/导出动作统一使用动作包文件名
 
 - 单动作动作包（绝大多数 FBX）在合并、导出、视口载入、插件 `export_asset` 时统一使用文件名作为动作名：`TwinSword_Attack01.FBX` → `TwinSword_Attack01`，不再出现 `Unreal Take` / `Take 001`。

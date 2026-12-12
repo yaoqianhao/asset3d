@@ -401,6 +401,15 @@ pub struct AirMaterialExtension {
     pub thickness: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_texture: Option<u32>,
+    /// `KHR_materials_scatter.scatterStrengthFactor`。这是 2025 年新扩展；
+    /// 视口没有散射积分，非零时按「不透明材质」降级预览，而不是当成纯折射空气
+    /// （否则头骨这类 transmission=1 + scatter 的物体会整块消失）。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub scatter: f32,
+}
+
+fn is_zero_f32(value: &f32) -> bool {
+    value.abs() <= 1e-6
 }
 
 /// `KHR_node_visibility` 的显式值；缺省节点按可见处理。
