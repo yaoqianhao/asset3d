@@ -248,6 +248,38 @@ pub fn import(
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             .max(0.0) as f32;
+        let scatter_color = read_fixed(
+            extensions.and_then(|ext| {
+                ext.pointer("/KHR_materials_scatter/multiscatterColorFactor")
+            }),
+            3,
+            0.0,
+        );
+        let scatter_anisotropy = extensions
+            .and_then(|ext| ext.pointer("/KHR_materials_scatter/scatterAnisotropy"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(-0.99, 0.99) as f32;
+        let attenuation_color = read_fixed(
+            volume.and_then(|ext| ext.get("attenuationColor")),
+            3,
+            1.0,
+        );
+        let attenuation_distance = volume
+            .and_then(|ext| ext.get("attenuationDistance"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as f32;
+        let ior = extensions
+            .and_then(|ext| ext.pointer("/KHR_materials_ior/ior"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.5)
+            .max(1.0) as f32;
+        let dispersion = extensions
+            .and_then(|ext| ext.pointer("/KHR_materials_dispersion/dispersion"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .max(0.0) as f32;
         if scatter > 0.0 {
             scatter_materials += 1;
         }
@@ -258,12 +290,18 @@ pub fn import(
                 thickness,
                 thickness_texture,
                 scatter,
+                scatter_color,
+                scatter_anisotropy,
+                attenuation_color,
+                attenuation_distance,
+                ior,
+                dispersion,
             });
         }
     }
     if scatter_materials > 0 {
         doc.note(format!(
-            "{scatter_materials} 个材质使用 KHR_materials_scatter；视口没有散射积分，按不透明材质降级预览（避免 transmission=1 的物体被当成纯折射空气而消失）"
+            "{scatter_materials} 个材质使用 KHR_materials_scatter；视口按 transmission/volume/scatter 近似渲染（散射颜色 + 吸收 + 相干折射，非深度剥离式次表面散射）"
         ));
     }
     if metallic_defaulted > 0 {
@@ -2160,12 +2198,16 @@ mod tests {
                     "KHR_materials_transmission": { "transmissionFactor": 1.0 },
                     "KHR_materials_volume": {
                         "thicknessFactor": 0.2,
+                        "attenuationColor": [0.36, 0.48, 0.39],
                         "attenuationDistance": 0.016
                     },
                     "KHR_materials_scatter": {
                         "scatterStrengthFactor": 1.0,
-                        "multiscatterColorFactor": [0.16, 0.52, 0.59]
-                    }
+                        "multiscatterColorFactor": [0.16, 0.52, 0.59],
+                        "scatterAnisotropy": 0.2
+                    },
+                    "KHR_materials_ior": { "ior": 1.38 },
+                    "KHR_materials_dispersion": { "dispersion": 0.57 }
                 }
             }],
             "scenes": [{ "nodes": [] }]
@@ -2182,6 +2224,12 @@ mod tests {
         assert_eq!(extension.transmission, 1.0);
         assert_eq!(extension.thickness, 0.2);
         assert_eq!(extension.scatter, 1.0);
+        assert_eq!(extension.scatter_color, [0.16, 0.52, 0.59]);
+        assert!((extension.scatter_anisotropy - 0.2).abs() < 1e-6);
+        assert_eq!(extension.attenuation_color, [0.36, 0.48, 0.39]);
+        assert!((extension.attenuation_distance - 0.016).abs() < 1e-6);
+        assert!((extension.ior - 1.38).abs() < 1e-6);
+        assert!((extension.dispersion - 0.57).abs() < 1e-6);
         assert!(
             doc.issues.iter().any(|note| note.contains("KHR_materials_scatter")),
             "应明确记录散射材质按不透明降级：{:?}",

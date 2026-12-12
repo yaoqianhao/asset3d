@@ -401,11 +401,39 @@ pub struct AirMaterialExtension {
     pub thickness: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_texture: Option<u32>,
-    /// `KHR_materials_scatter.scatterStrengthFactor`。这是 2025 年新扩展；
-    /// 视口没有散射积分，非零时按「不透明材质」降级预览，而不是当成纯折射空气
-    /// （否则头骨这类 transmission=1 + scatter 的物体会整块消失）。
+    /// `KHR_materials_scatter.scatterStrengthFactor`。
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub scatter: f32,
+    /// `KHR_materials_scatter.multiscatterColorFactor`（线性色）。
+    #[serde(default, skip_serializing_if = "is_zero_rgb")]
+    pub scatter_color: [f32; 3],
+    /// `KHR_materials_scatter.scatterAnisotropy`，范围 (-1, 1)。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub scatter_anisotropy: f32,
+    /// `KHR_materials_volume.attenuationColor`。
+    #[serde(default = "default_attenuation_color", skip_serializing_if = "is_white_rgb")]
+    pub attenuation_color: [f32; 3],
+    /// `KHR_materials_volume.attenuationDistance`；0 表示不吸收。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub attenuation_distance: f32,
+    /// `KHR_materials_ior.ior`；0 表示使用默认 1.5。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub ior: f32,
+    /// `KHR_materials_dispersion.dispersion`。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub dispersion: f32,
+}
+
+fn default_attenuation_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn is_zero_rgb(value: &[f32; 3]) -> bool {
+    value.iter().all(|component| component.abs() <= 1e-6)
+}
+
+fn is_white_rgb(value: &[f32; 3]) -> bool {
+    value.iter().all(|component| (*component - 1.0).abs() <= 1e-6)
 }
 
 fn is_zero_f32(value: &f32) -> bool {

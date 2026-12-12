@@ -39,8 +39,14 @@ struct Material {
     flags: vec4<f32>,
     // x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w = 有厚度贴图。
     flags2: vec4<f32>,
-    // x = transmissionFactor，y = thicknessFactor，zw 未用。
+    // x = transmissionFactor，y = thicknessFactor，z = ior，w = dispersion。
     volume: vec4<f32>,
+    // x = scatterStrengthFactor，y = scatterAnisotropy，z = attenuationDistance，w 未用。
+    volume2: vec4<f32>,
+    // 散射颜色（multiscatterColorFactor，线性 RGB）。
+    scatter_color: vec4<f32>,
+    // 体积吸收颜色（attenuationColor）。
+    attenuation_color: vec4<f32>,
     // 每个贴图槽位 2 个 vec4：offset（xy）与 scale/rotation（xy=scale, z=rotation）。
     // 顺序：base / normal / metallicRoughness / metallic / roughness / occlusion / emissive / thickness。
     uv: array<vec4<f32>, 16>,
@@ -272,6 +278,129 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 /// 反向旋转的贴图（normal 制造偏移、thickness 调制强度）采样离屏的不透明场景，
 /// 得到热浪效果；比真正做体积散射便宜，但颜色、运动方向和两图干涉关系与
 /// KHR_animation_pointer 样本一致。
+/// `KHR_materials_scatter` 的薄壁/体积散射近似。
+///
+/// 没有做真正的次表面散射积分（那需要深度剥离/扩散剖面），这里按 glTF 草稿的
+/// 语义把 transmission 能量拆成「相干折射」和「散射」两部分：
+/// - scatterStrength 决定散射占比；
+/// - multiscatterColor 提供散射颜色（与 baseColor 独立）；
+/// - attenuationColor / attenuationDistance / thickness 做 Beer-Lambert 吸收；
+/// - scatterAnisotropy 让前向/后向散射比例可调；
+/// - IOR 控制折射偏移与 Fresnel 高光。
+/// ScatteringSkull 的目标是「磨砂玻璃头骨」，这个近似能得到青色透光体积和柔和高光。
+fn scatter_shading(in: VsOut, uv_normal: vec2<f32>, thickness: f32) -> vec4<f32> {
+    var n = normalize(in.normal);
+    let v = normalize(u.camera_pos.xyz - in.world);
+    let l = normalize(u.light.xyz);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+
+    if (m.flags.y > 0.5) {
+        let sampled = textureSample(normal_tex, samp, uv_normal).xyz * 2.0 - vec3<f32>(1.0);
+        let scaled = vec2<f32>(sampled.x, sampled.y) * m.params.z;
+        let nz = sqrt(max(1.0 - dot(scaled, scaled), 0.0));
+        let basis = tangent_basis(in.world, n, uv_normal);
+        let perturbed = basis.t * scaled.x + basis.b * scaled.y + n * nz;
+        if (dot(perturbed, perturbed) > 1e-12) {
+            n = normalize(perturbed);
+        }
+    }
+
+    let uv_base = transform_uv(in.uv, 0u);
+    var albedo = m.base_color.rgb;
+    if (m.flags.x > 0.5) {
+        albedo = albedo * textureSample(base_tex, samp, uv_base).rgb;
+    }
+
+    var roughness = clamp(m.params.y, 0.04, 1.0);
+    var ao = 1.0;
+    if (m.flags.z > 0.5) {
+        let orm = textureSample(mr_tex, samp, transform_uv(in.uv, 2u));
+        roughness = roughness * orm.g;
+        ao = orm.r;
+    }
+    if (m.flags2.y > 0.5) {
+        ao = textureSample(occlusion_tex, samp, transform_uv(in.uv, 5u)).r;
+    }
+    let occlusion = mix(1.0, clamp(ao, 0.0, 1.0), clamp(m.params.w, 0.0, 1.0));
+
+    let scatter_strength = clamp(m.volume2.x, 0.0, 1.0);
+    let scatter_color = max(m.scatter_color.rgb, vec3<f32>(0.0));
+    let base_color = mix(albedo, scatter_color, scatter_strength);
+
+    // 几何厚度：thicknessFactor × thicknessTexture（贴图值 0..1）。
+    let thickness_world = clamp(thickness * m.volume.y, 0.0, 1.0);
+    var absorption = mix(
+        vec3<f32>(1.0),
+        clamp(m.attenuation_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)),
+        clamp(thickness_world * 4.0, 0.0, 1.0),
+    );
+    if (m.volume2.z > 1e-6) {
+        // 0.05 是预览用的经验缩放：按真实 attenuationDistance 直接算，0.2m 的
+        // 头骨在 1.7cm 吸收距离下会接近全黑，和官方磨砂玻璃观感不符。
+        let optical = thickness_world / max(m.volume2.z, 1e-4) * 0.05;
+        absorption = exp(-optical * (vec3<f32>(1.0) - m.attenuation_color.rgb));
+    }
+
+    // 漫反射用原始 ndl（允许背面接收前向散射）；高光必须截到非负，否则
+    // 眼睛/牙缝的擦边像素会出现负的 spec，表现为黑边和亮斑。
+    let ndl_raw = dot(n, l);
+    let ndl = max(ndl_raw, 0.0);
+    let ndv = max(dot(n, v), 1e-4);
+    // 对比度优先：背光面留一点前向散射，但不要用大 wrap 把阴影抹平。
+    let wrap = clamp((ndl_raw + 0.15) / 1.15, 0.0, 1.0);
+    let back = pow(clamp(dot(-n, l), 0.0, 1.0), 1.5);
+    let anisotropy = clamp(m.volume2.y, -0.99, 0.99);
+    let back_weight = 0.5 + 0.5 * anisotropy;
+    let scatter_light = base_color
+        * (0.18 + 0.70 * wrap + 0.40 * back * back_weight)
+        * occlusion * 2.4;
+    let ambient = scatter_color * (0.05 + 0.04 * occlusion);
+
+    // 相干透射：采样离屏场景，带轻微 IOR 折射和色散分离。
+    let dims = vec2<f32>(textureDimensions(scene_tex));
+    let screen = in.clip.xy / dims;
+    let ior = clamp(m.volume.z, 1.0, 2.5);
+    let ior_scale = clamp((ior - 1.0) * 0.6, 0.0, 1.0);
+    let strength = (0.004 + thickness * 0.03) * ior_scale;
+    let offset = vec2<f32>(n.x, -n.y) * strength;
+    let dispersion = clamp(m.volume.w, 0.0, 1.0) * 0.012;
+    let uv_r = clamp(screen + offset * (1.0 + dispersion), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen + offset * (1.0 + dispersion * 2.0), vec2<f32>(0.002), vec2<f32>(0.998));
+    let transmitted = vec3<f32>(
+        textureSample(scene_tex, scene_sampler, uv_r).r,
+        textureSample(scene_tex, scene_sampler, uv_g).g,
+        textureSample(scene_tex, scene_sampler, uv_b).b,
+    ) * absorption;
+
+    // Fresnel 高光：IOR 1.38 的 F0 约 0.025，边缘更亮。
+    let f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    let h = normalize(l + v);
+    let ndh = max(dot(n, h), 0.0);
+    let vdh = max(dot(v, h), 0.0);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / max(PI * denom * denom, 1e-6);
+    let f = f0 + (1.0 - f0) * pow(1.0 - vdh, 5.0);
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4))
+        * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
+    // 上界防止掠射角的 D/G 爆出孤立白点。
+    let spec = min(d * f * g / max(4.0 * ndl * ndv, 1e-4), 8.0) * 1.6;
+    let rim = pow(1.0 - ndv, 3.0) * 0.18;
+
+    var color = mix(transmitted, scatter_light, scatter_strength) + ambient;
+    color = color + vec3<f32>(spec * 0.9 + rim);
+    // 青色散射在 ACES/Reinhard 后容易发灰，轻推一下饱和度，接近官方磨砂玻璃。
+    let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+    color = max(mix(vec3<f32>(luma), color, 1.35), vec3<f32>(0.0));
+    color = color / (color + vec3<f32>(1.0));
+    return vec4<f32>(color, 1.0);
+}
+
 @fragment
 fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
     let uv_normal = transform_uv(in.uv, 1u);
@@ -280,6 +409,9 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
     var thickness = 0.0;
     if (m.flags2.w > 0.5) {
         thickness = clamp(textureSample(thickness_tex, samp, uv_thickness).r, 0.0, 1.0);
+    }
+    if (m.volume2.x > 1e-4) {
+        return scatter_shading(in, uv_normal, thickness);
     }
     // 偏移以屏幕比例计；0.004 是极轻的底噪，thickness 让中心热浪明显、边缘收敛。
     let strength = 0.010 + thickness * (0.045 + clamp(m.volume.y * 10.0, 0.0, 1.0) * 0.045);

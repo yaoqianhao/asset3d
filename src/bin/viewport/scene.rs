@@ -93,8 +93,20 @@ pub struct Material {
     /// `KHR_materials_volume.thicknessFactor`。
     pub thickness: f32,
     pub thickness_texture: Option<Arc<TexImage>>,
-    /// `KHR_materials_scatter.scatterStrengthFactor`；非零时禁用纯折射路径。
+    /// `KHR_materials_scatter.scatterStrengthFactor`。
     pub scatter: f32,
+    /// `KHR_materials_scatter.multiscatterColorFactor`。
+    pub scatter_color: [f32; 3],
+    /// `KHR_materials_scatter.scatterAnisotropy`。
+    pub scatter_anisotropy: f32,
+    /// `KHR_materials_volume.attenuationColor`。
+    pub attenuation_color: [f32; 3],
+    /// `KHR_materials_volume.attenuationDistance`；0 = 不吸收。
+    pub attenuation_distance: f32,
+    /// `KHR_materials_ior.ior`。
+    pub ior: f32,
+    /// `KHR_materials_dispersion.dispersion`。
+    pub dispersion: f32,
     /// 每个贴图槽位的 `KHR_texture_transform`；animatable。
     pub uv: [UvTransform; UV_SLOT_COUNT],
 }
@@ -207,6 +219,12 @@ impl Material {
             thickness: 0.0,
             thickness_texture: None,
             scatter: 0.0,
+            scatter_color: [0.0, 0.0, 0.0],
+            scatter_anisotropy: 0.0,
+            attenuation_color: [1.0, 1.0, 1.0],
+            attenuation_distance: 0.0,
+            ior: 1.5,
+            dispersion: 0.0,
             uv: [UvTransform::default(); UV_SLOT_COUNT],
         }
     }
@@ -1637,6 +1655,26 @@ fn material_of(
         thickness_texture,
         scatter: extension
             .map(|extension| extension.scatter.max(0.0))
+            .unwrap_or(0.0),
+        scatter_color: extension
+            .map(|extension| extension.scatter_color)
+            .filter(|color| color.iter().any(|component| *component > 0.0))
+            .unwrap_or([1.0, 1.0, 1.0]),
+        scatter_anisotropy: extension
+            .map(|extension| extension.scatter_anisotropy.clamp(-0.99, 0.99))
+            .unwrap_or(0.0),
+        attenuation_color: extension
+            .map(|extension| extension.attenuation_color)
+            .unwrap_or([1.0, 1.0, 1.0]),
+        attenuation_distance: extension
+            .map(|extension| extension.attenuation_distance.max(0.0))
+            .unwrap_or(0.0),
+        ior: extension
+            .map(|extension| extension.ior)
+            .filter(|ior| *ior >= 1.0)
+            .unwrap_or(1.5),
+        dispersion: extension
+            .map(|extension| extension.dispersion.max(0.0))
             .unwrap_or(0.0),
         uv,
     }

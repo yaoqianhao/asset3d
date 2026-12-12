@@ -429,7 +429,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 | morph `weights` | `morph_animations` + `morph_sets` | CPU 按权重累加位置/法线增量，整块重传顶点缓冲 |
 | `KHR_animation_pointer` | `pointer_animations` | 基色 / 自发光 / 节点可见性 / 内置贴图槽位的 `KHR_texture_transform` / 体积厚度贴图 |
 | `KHR_materials_transmission` + `KHR_materials_volume` | `material_extensions` | 离屏不透明场景 + 屏幕空间折射；normal / thickness 双贴图反向旋转复现热浪 |
-| `KHR_materials_scatter` | `material_extensions.scatter` | 暂不做散射积分；非零时按不透明材质降级预览，避免 `ScatteringSkull` 这类 `transmission=1` 的物体整块消失 |
+| `KHR_materials_scatter` | `material_extensions` | transmission/volume/scatter 近似：multiscatter 颜色 + attenuation 吸收 + 相干折射 + 各向异性，`ScatteringSkull` 呈青色透光头骨 |
 | `STEP` / `LINEAR` / `CUBICSPLINE` | `interpolation` + in/out 切线 | step 保持、linear 插值、cubic 走三次 Hermite |
 
 - 播放列表按动画名合并 TRS / morph / pointer 三份数组；`N` 键在全部动画间循环，不再只认第一条。

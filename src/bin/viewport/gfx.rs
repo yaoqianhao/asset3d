@@ -91,8 +91,14 @@ struct MaterialUniform {
     flags: [f32; 4],
     /// x = 有独立粗糙度贴图，y = 有遮蔽贴图，z = 有自发光贴图，w = 有厚度贴图。
     flags2: [f32; 4],
-    /// x = transmissionFactor，y = volume thicknessFactor，zw 未用。
+    /// x = transmissionFactor，y = thicknessFactor，z = ior，w = dispersion。
     volume: [f32; 4],
+    /// x = scatterStrengthFactor，y = scatterAnisotropy，z = attenuationDistance，w 未用。
+    volume2: [f32; 4],
+    /// 散射颜色（`multiscatterColorFactor`，线性 RGB）。
+    scatter_color: [f32; 4],
+    /// 体积吸收颜色（`attenuationColor`）。
+    attenuation_color: [f32; 4],
     /// 每个贴图槽位 2 个 vec4：`[offset.xy, 0, 0]` 与 `[scale.xy, rotation, 0]`。
     /// 8 个槽位 × 2 = 16 个 vec4；顺序与 `scene::UV_*` 常量一致。
     uv: [[f32; 4]; 16],
@@ -239,6 +245,8 @@ pub struct Gfx {
     scene_color_bind: wgpu::BindGroup,
     scene_sampler: wgpu::Sampler,
     transmission_pipeline: wgpu::RenderPipeline,
+    /// 透射/散射材质的深度预通道：只写深度，保证颜色阶段每个像素只画最近的一层。
+    transmission_depth_pipeline: wgpu::RenderPipeline,
     scene: Option<GpuScene>,
     /// 参考地板：常驻的一条线段缓冲。没有模型的空窗口靠它证明「视口活着」，
     /// 有模型时它就是地面参照，所以一直画、不随 `clear_scene` 消失。
@@ -427,7 +435,10 @@ impl Gfx {
                     params: [0.0, 0.85, 1.0, 1.0],
                     flags: [0.0; 4],
                     flags2: [0.0; 4],
-                    volume: [0.0; 4],
+                    volume: [0.0, 0.0, 1.5, 0.0],
+                    volume2: [0.0; 4],
+                    scatter_color: [1.0, 1.0, 1.0, 0.0],
+                    attenuation_color: [1.0, 1.0, 1.0, 0.0],
                     uv: uv_uniform(&[UvTransform::default(); UV_SLOT_COUNT]),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -930,9 +941,9 @@ impl Gfx {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: DEPTH_FORMAT,
                 depth_write_enabled: false,
-                // 折射层是“空气”，它的深度与煤火/锅沿互相穿插；按深度剔除会只剩
-                // 一条后沿有波纹。Always 让整块罩面都参与采样，热浪才铺满开口。
-                depth_compare: wgpu::CompareFunction::Always,
+                // 先跑深度预通道写入最近的一层，再按 LessEqual 只画这一层：
+                // 否则 ScatteringSkull 的背面/内腔会全部叠上来，出现黑色描边。
+                depth_compare: wgpu::CompareFunction::LessEqual,
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
@@ -940,6 +951,77 @@ impl Gfx {
             multiview: None,
             cache: None,
         });
+
+        let transmission_depth_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("asset3d-viewport-transmission-depth-layout"),
+                // 顶点着色器只用到 group0/group2；group1 仍要占位，否则 bone 会
+                // 被排到 group1，和 shader 的 `@group(2)` 对不上。
+                bind_group_layouts: &[&bind_group_layout, &material_layout, &bone_layout],
+                push_constant_ranges: &[],
+            });
+        let transmission_depth_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("asset3d-viewport-transmission-depth-pipeline"),
+                layout: Some(&transmission_depth_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_main",
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 0,
+                                shader_location: 0,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x3,
+                                offset: 12,
+                                shader_location: 1,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x2,
+                                offset: 24,
+                                shader_location: 2,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Uint16x4,
+                                offset: 32,
+                                shader_location: 3,
+                            },
+                            wgpu::VertexAttribute {
+                                format: wgpu::VertexFormat::Float32x4,
+                                offset: 40,
+                                shader_location: 4,
+                            },
+                        ],
+                    }],
+                },
+                // 深度-only：不需要片元着色器，也不写颜色。
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
 
         let grid = reference_grid();
         // 场景侧的顶点是 32 字节的 `Vertex`（带 UV），地板只留位置 + 颜色。
@@ -982,6 +1064,7 @@ impl Gfx {
             scene_color_bind,
             scene_sampler,
             transmission_pipeline,
+            transmission_depth_pipeline,
             scene: None,
             grid_pipeline,
             grid_vertices,
@@ -1094,7 +1177,30 @@ impl Gfx {
                             flag(material.emissive_texture.is_some()),
                             flag(material.thickness_texture.is_some()),
                         ],
-                        volume: [material.transmission, material.thickness, 0.0, 0.0],
+                        volume: [
+                            material.transmission,
+                            material.thickness,
+                            material.ior,
+                            material.dispersion,
+                        ],
+                        volume2: [
+                            material.scatter,
+                            material.scatter_anisotropy,
+                            material.attenuation_distance,
+                            0.0,
+                        ],
+                        scatter_color: [
+                            material.scatter_color[0],
+                            material.scatter_color[1],
+                            material.scatter_color[2],
+                            0.0,
+                        ],
+                        attenuation_color: [
+                            material.attenuation_color[0],
+                            material.attenuation_color[1],
+                            material.attenuation_color[2],
+                            0.0,
+                        ],
                         uv: uv_uniform(&material.uv),
                     };
                     let uniform = self
@@ -1196,10 +1302,9 @@ impl Gfx {
                 bind,
                 mesh: part.mesh,
                 node: part.node,
-                // `KHR_materials_scatter` 还没有散射积分：按不透明材质降级，不能把它
-                // 当纯折射空气画，否则 ScatteringSkull 这类 transmission=1 的物体整块消失。
+                // scatter 材质也走这条离屏透射 pass：着色器按 volume2.x 分支到
+                // 体积散射着色，而不是像 HeatDome 那样只采样折射背景。
                 transmission: part.material.transmission > 0.01
-                    && part.material.scatter <= 1e-6
                     && (part.material.thickness > 0.0
                         || part.material.thickness_texture.is_some()),
             });
@@ -1659,6 +1764,55 @@ impl Gfx {
             }
             // 时间轴与骨骼线框不在这一遍画：它们属于“屏幕叠加”，要压在不透明
             // 场景之上而不是被折射进 scene_color。
+        }
+        // 透射/散射材质的深度预通道：只写深度，不写颜色。头骨的背面与内腔很多，
+        // 不先定深度会在颜色阶段全部叠加，出现黑色描边。
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("asset3d-viewport-transmission-depth-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: self.depth.as_ref().map(|depth| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(scene) = &self.scene {
+                let has_transmission = scene.parts.iter().any(|part| part.transmission);
+                if has_transmission {
+                    pass.set_pipeline(&self.transmission_depth_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(2, &scene.bones, &[]);
+                    pass.set_vertex_buffer(0, scene.vertices.slice(..));
+                    pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    for part in &scene.parts {
+                        if !part.transmission
+                            || self.hidden_meshes.contains(&part.mesh)
+                            || !scene
+                                .node_visible
+                                .get(part.node as usize)
+                                .copied()
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        // 顶点阶段用不到，但管线布局占位 group1；wgpu 要求设置。
+                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                        pass.draw_indexed(
+                            part.index_start..part.index_start + part.index_count,
+                            0,
+                            0..1,
+                        );
+                    }
+                }
+            }
         }
         // 把离屏不透明场景贴回交换链；透射材质随后采样这张纹理做折射。
         {

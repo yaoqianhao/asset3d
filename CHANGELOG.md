@@ -17,14 +17,16 @@ AIGC:
 
 ## [Unreleased]
 
-### 修复：ScatteringSkull 等 `KHR_materials_scatter` 资产无法预览
+### 改进：ScatteringSkull 完整透射/体积/散射预览
 
 - 根因：`ScatteringSkull` 的材质同时有 `transmission=1`、`thickness=0.2` 和 `KHR_materials_scatter`；旧逻辑把所有带厚度的透射材质都当「纯折射空气」画，头骨完全变成背景采样，看起来像空场景。
-- `AirMaterialExtension` 新增 `scatter`（`scatterStrengthFactor`），导入时保留并在 `doc.issues` 里说明降级；视口对 `scatter > 0` 的材质按不透明材质预览，不再走屏幕空间折射。
-- 已重新导出验证：`ScatteringSkull` 可见；AIR 中仍保留 `transmission=1 / thickness=0.2 / scatter=1` 原始数据。
-- 单测 +1：散射材质字段保留 + 降级说明。
+- `AirMaterialExtension` 新增 `scatter` / `scatter_color` / `scatter_anisotropy` / `attenuation_color` / `attenuation_distance` / `ior` / `dispersion`，AIR 完整保留原始扩展参数。
+- 视口新增散射着色：transmission 能量按 `scatterStrengthFactor` 分成相干折射与散射两部分；`multiscatterColorFactor` 提供青色散射色，`attenuationColor` / `attenuationDistance` / `thicknessTexture` 做吸收，`scatterAnisotropy` 调前向/后向比例，IOR 控制折射与 Fresnel，dispersion 做 RGB 分离采样。
+- 新增透射/散射深度预通道（只写深度，不写颜色），颜色阶段只画最近一层；解决头骨背面/内腔叠加造成的黑边。
+- 已重新导出验证：`ScatteringSkull` 呈青色透光头骨；源文件与回读 AIR 截图逐像素一致。
+- 单测 +1：散射/吸收/IOR/色散字段保留与解析。
 - 修复前后截图：[before](docs/images/scattering-skull-before.png) / [after](docs/images/scattering-skull-after.png)。
-- 说明：这不是完整散射实现，材质颜色/透光仍按不透明 PBR 近似；后续若要物理正确的次表面散射需要专门的散射/厚度积分。
+- 说明：这是屏幕空间近似，不是深度剥离/扩散剖面的物理次表面散射；颜色、吸收和透光方向可用，极端厚度/多层散射仍会有偏差。
 
 ### 修复：合并/导出动作统一使用动作包文件名
 
