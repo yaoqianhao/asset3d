@@ -547,6 +547,8 @@ fn main() {
         status: String::new(),
         status_bad: false,
         offline_busy: false,
+        offline_settings: None,
+        offline_preview: None,
         layout: None,
         hover: None,
         pressed: None,
@@ -648,6 +650,47 @@ struct TexPickState {
 struct MeshMenuState {
     anchor: (f32, f32),
     labels: Vec<String>,
+}
+
+struct OfflineSettings {
+    width: u32,
+    height: u32,
+    samples: u32,
+    bounces: u32,
+    density: f32,
+    voxel: u32,
+    threshold: f32,
+    env_intensity: f32,
+    adaptive: bool,
+    denoise: bool,
+    env: Option<PathBuf>,
+    format: &'static str,
+}
+
+impl Default for OfflineSettings {
+    fn default() -> Self {
+        Self {
+            width: 512,
+            height: 512,
+            samples: 256,
+            bounces: 16,
+            density: 0.45,
+            voxel: 48,
+            threshold: 0.02,
+            env_intensity: 1.0,
+            adaptive: true,
+            denoise: true,
+            env: None,
+            format: "EXR",
+        }
+    }
+}
+
+struct PreviewState {
+    pixels: Vec<u8>,
+    width: u32,
+    height: u32,
+    title: String,
 }
 
 impl RenameState {
@@ -755,6 +798,10 @@ struct ViewportApp {
     status_bad: bool,
     /// 离线路径追踪是否正在后台跑；避免重复点击排队。
     offline_busy: bool,
+    /// 离线渲染设置模态框。
+    offline_settings: Option<OfflineSettings>,
+    /// 渲染完成后的图像预览。
+    offline_preview: Option<PreviewState>,
     /// 上一屏的布局。鼠标事件用它做命中测试，和绘制读的是同一份矩形表。
     layout: Option<ui::Layout>,
     hover: Option<ui::Hit>,
@@ -966,6 +1013,8 @@ impl ViewportApp {
         self.status.clear();
         self.status_bad = false;
         self.offline_busy = false;
+        self.offline_settings = None;
+        self.offline_preview = None;
         self.ui_dirty = true;
         if let Some(window) = &self.window {
             window.set_title(TITLE_IDLE);
@@ -1375,7 +1424,7 @@ impl ViewportApp {
             // 把另一个动作文件的动作并进当前骨骼网格体（可反复点，逐个并入）。
             ui::ButtonId::MergeActions => self.open_merge_menu(),
             ui::ButtonId::Hair => self.bake_hair_current(),
-            ui::ButtonId::OfflineRender => self.offline_render(),
+            ui::ButtonId::OfflineRender => self.open_offline_settings(),
         }
     }
 
@@ -1484,6 +1533,87 @@ impl ViewportApp {
         }
     }
 
+    fn open_offline_settings(&mut self) {
+        if self.offline_busy {
+            self.set_status("离线渲染已经在跑，等当前任务结束", true);
+            return;
+        }
+        if self.current.is_none() {
+            self.set_status("先导入一个资产，再做离线渲染", true);
+            return;
+        }
+        self.offline_settings = Some(OfflineSettings::default());
+        self.offline_preview = None;
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    fn adjust_offline(&mut self, field: ui::OfflineField, delta: i32) {
+        let Some(settings) = self.offline_settings.as_mut() else {
+            return;
+        };
+        let step = |value: f32, step: f32, min: f32, max: f32| {
+            (value + step * delta as f32).clamp(min, max)
+        };
+        match field {
+            ui::OfflineField::Width => {
+                settings.width = (settings.width as i32 + delta * 64).clamp(64, 4096) as u32
+            }
+            ui::OfflineField::Height => {
+                settings.height = (settings.height as i32 + delta * 64).clamp(64, 4096) as u32
+            }
+            ui::OfflineField::Samples => {
+                settings.samples = (settings.samples as i32 + delta * 32).clamp(8, 8192) as u32
+            }
+            ui::OfflineField::Bounces => {
+                settings.bounces = (settings.bounces as i32 + delta * 2).clamp(1, 64) as u32
+            }
+            ui::OfflineField::Density => {
+                settings.density = step(settings.density, 0.05, 0.0, 0.95)
+            }
+            ui::OfflineField::Voxel => {
+                settings.voxel = (settings.voxel as i32 + delta * 8).clamp(16, 128) as u32
+            }
+            ui::OfflineField::Threshold => {
+                settings.threshold = step(settings.threshold, 0.005, 0.001, 0.2)
+            }
+            ui::OfflineField::EnvIntensity => {
+                settings.env_intensity = step(settings.env_intensity, 0.1, 0.0, 8.0)
+            }
+        }
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    fn toggle_offline(&mut self, toggle: ui::OfflineToggle) {
+        let Some(settings) = self.offline_settings.as_mut() else {
+            return;
+        };
+        match toggle {
+            ui::OfflineToggle::Adaptive => settings.adaptive = !settings.adaptive,
+            ui::OfflineToggle::Denoise => settings.denoise = !settings.denoise,
+        }
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    fn pick_offline_environment(&mut self) {
+        let owner = hwnd_of_opt(self.window.as_deref());
+        let initial = if self.doc_dir.as_os_str().is_empty() {
+            None
+        } else {
+            Some(self.doc_dir.as_path())
+        };
+        let Some(path) = win32::pick_environment_file(owner, "选择 HDR 环境", initial) else {
+            return;
+        };
+        if let Some(settings) = self.offline_settings.as_mut() {
+            settings.env = Some(path);
+            self.ui_dirty = true;
+            self.redraw();
+        }
+    }
+
     /// 后台跑离线 CPU 路径追踪：不阻塞 UI，完成后通过事件回主线程。
     fn offline_render(&mut self) {
         if self.offline_busy {
@@ -1494,41 +1624,51 @@ impl ViewportApp {
             self.set_status("先导入一个资产，再做离线渲染", true);
             return;
         }
+        let Some(settings) = self.offline_settings.take() else {
+            self.set_status("离线渲染设置已失效，请重新打开", true);
+            return;
+        };
         let (doc, report) = match self.display_doc() {
             Ok(value) => value,
             Err(error) => {
+                self.offline_settings = Some(settings);
                 self.set_status(format!("离线渲染失败：{error}"), true);
                 return;
             }
         };
         if let Some(error) = report.failed.first() {
+            self.offline_settings = Some(settings);
             self.set_status(format!("离线渲染失败：{error}"), true);
             return;
         }
         let stem = self.export_stem();
-        let name = format!("{stem}.pathtrace.exr");
+        let ext = if settings.format == "PNG" { "png" } else { "exr" };
+        let name = format!("{stem}.pathtrace.{ext}");
         let Some(out) =
-            self.ask_export_path("离线渲染（PNG / EXR）", PATHTRACE_FILTER, "exr", &name)
+            self.ask_export_path("离线渲染（PNG / EXR）", PATHTRACE_FILTER, ext, &name)
         else {
+            self.offline_settings = Some(settings);
             self.set_status("已取消离线渲染", false);
             return;
         };
         let options = asset3d_core::pathtrace::RenderOptions {
-            width: 512,
-            height: 512,
-            samples: 256,
-            bounces: 16,
+            width: settings.width,
+            height: settings.height,
+            samples: settings.samples,
+            bounces: settings.bounces,
             seed: 0x5EED_1234,
-            density: 0.45,
-            denoise: true,
-            env: None,
-            env_intensity: 1.0,
-            adaptive: true,
-            adaptive_threshold: 0.02,
-            voxel_resolution: 48,
+            density: settings.density,
+            denoise: settings.denoise,
+            env: settings.env.clone(),
+            env_intensity: settings.env_intensity,
+            adaptive: settings.adaptive,
+            adaptive_threshold: settings.threshold,
+            voxel_resolution: settings.voxel,
         };
         let proxy = self.proxy.clone();
         self.offline_busy = true;
+        self.offline_settings = None;
+        self.offline_preview = None;
         self.set_status(format!("离线渲染中：{}", out.display()), false);
         std::thread::spawn(move || {
             let result = asset3d_core::pathtrace::render_doc(&doc, &out, &options).map(|_| out);
@@ -3434,6 +3574,38 @@ impl ViewportApp {
             }),
             _ => None,
         };
+        let offline_env = self
+            .offline_settings
+            .as_ref()
+            .and_then(|settings| settings.env.as_ref())
+            .map(|path| file_name_of(path))
+            .unwrap_or_else(|| "无".to_string());
+        let offline_format = self
+            .offline_settings
+            .as_ref()
+            .map(|settings| settings.format.to_string())
+            .unwrap_or_default();
+        let offline_view = self.offline_settings.as_ref().map(|settings| ui::OfflineView {
+            width: settings.width,
+            height: settings.height,
+            samples: settings.samples,
+            bounces: settings.bounces,
+            density: settings.density,
+            voxel: settings.voxel,
+            threshold: settings.threshold,
+            env_intensity: settings.env_intensity,
+            adaptive: settings.adaptive,
+            denoise: settings.denoise,
+            env: &offline_env,
+            format: &offline_format,
+            busy: self.offline_busy,
+        });
+        let preview_view = self.offline_preview.as_ref().map(|preview| ui::PreviewView {
+            pixels: &preview.pixels,
+            width: preview.width,
+            height: preview.height,
+            title: &preview.title,
+        });
         let input = ui::LayoutInput {
             width,
             height,
@@ -3469,6 +3641,8 @@ impl ViewportApp {
             pick: pick_view,
             mesh_menu: mesh_menu_view,
             merge_menu: merge_menu_view,
+            offline: offline_view,
+            preview: preview_view,
             edit_hint: &edit_hint,
             hover: self.hover,
             pressed: self.pressed,
@@ -3495,6 +3669,15 @@ impl ViewportApp {
             return;
         };
         let (x, y) = (cursor.x as f32, cursor.y as f32);
+
+        // 离线设置/预览是模态框：只处理框内控件，点框外不转相机。
+        if self.offline_settings.is_some() || self.offline_preview.is_some() {
+            self.ui_capture = true;
+            self.pressed = self.hit_at(x, y);
+            self.ui_dirty = true;
+            self.redraw();
+            return;
+        }
 
         // 菜单展开时，点菜单外面第一下只负责收菜单——不能顺手再触发一次按钮，
         // 否则「关掉菜单」会变成「又导出了一次」。
@@ -3624,6 +3807,27 @@ impl ViewportApp {
         eprintln!("asset3d-gui: 点击 {hit:?}");
         match hit {
             ui::Hit::Button(id) => self.on_button(id),
+            ui::Hit::OfflineAdjust(field, delta) => self.adjust_offline(field, delta),
+            ui::Hit::OfflineToggle(toggle) => self.toggle_offline(toggle),
+            ui::Hit::OfflineFormat => {
+                if let Some(settings) = self.offline_settings.as_mut() {
+                    settings.format = if settings.format == "EXR" { "PNG" } else { "EXR" };
+                    self.ui_dirty = true;
+                    self.redraw();
+                }
+            }
+            ui::Hit::OfflineEnv => self.pick_offline_environment(),
+            ui::Hit::OfflineStart => self.offline_render(),
+            ui::Hit::OfflineCancel => {
+                self.offline_settings = None;
+                self.ui_dirty = true;
+                self.redraw();
+            }
+            ui::Hit::PreviewClose => {
+                self.offline_preview = None;
+                self.ui_dirty = true;
+                self.redraw();
+            }
             ui::Hit::Row(index) => self.open_row(index),
             // 菜单项：先收菜单再动作，导出对话框弹出时背后不会挂着一层菜单。
             ui::Hit::PopupItem(0) => {
@@ -4242,7 +4446,24 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                 match result {
                     Ok(path) => {
                         eprintln!("asset3d-gui: 离线渲染完成 {}", path.display());
+                        match image::open(&path) {
+                            Ok(image) => {
+                                let rgba = image.to_rgba8();
+                                let (width, height) = rgba.dimensions();
+                                self.offline_preview = Some(PreviewState {
+                                    pixels: rgba.into_raw(),
+                                    width,
+                                    height,
+                                    title: format!("离线渲染预览 · {}", file_name_of(&path)),
+                                });
+                            }
+                            Err(error) => {
+                                eprintln!("asset3d-gui: 预览图读取失败：{error}");
+                            }
+                        }
                         self.set_status(format!("离线渲染完成：{}", path.display()), false);
+                        self.ui_dirty = true;
+                        self.redraw();
                     }
                     Err(error) => {
                         eprintln!("asset3d-gui: 离线渲染失败：{error}");
@@ -4446,7 +4667,13 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                     }
                 }
                 Key::Named(NamedKey::Escape) => {
-                    if self.tex_pick.take().is_some() {
+                    if self.offline_preview.take().is_some() {
+                        self.ui_dirty = true;
+                        self.redraw();
+                    } else if self.offline_settings.take().is_some() {
+                        self.ui_dirty = true;
+                        self.redraw();
+                    } else if self.tex_pick.take().is_some() {
                         self.ui_dirty = true;
                         self.redraw();
                     } else if self.mesh_menu.take().is_some() {

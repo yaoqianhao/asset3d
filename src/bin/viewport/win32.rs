@@ -406,6 +406,17 @@ pub fn pick_texture_file(
     pick_file(owner, title, FILTER, "png", "", initial_dir, DialogKind::Open)
 }
 
+/// 离线渲染的 HDR 环境贴图：Radiance `.hdr` 或 OpenEXR `.exr`。
+pub fn pick_environment_file(
+    owner: isize,
+    title: &str,
+    initial_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    const FILTER: &str =
+        "HDR 环境 (*.hdr;*.exr)\0*.hdr;*.exr\0Radiance HDR (*.hdr)\0*.hdr\0OpenEXR (*.exr)\0*.exr\0所有文件 (*.*)\0*.*\0";
+    pick_file(owner, title, FILTER, "hdr", "", initial_dir, DialogKind::Open)
+}
+
 /// 弹系统「保存文件」对话框，返回用户选定的目标路径；取消返回 `None`。
 ///
 /// `default_name` 预填文件名（导出 AIR / 加载器时带一个合理的默认名，用户只改目录

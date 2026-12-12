@@ -122,6 +122,33 @@ pub enum Hit {
     MeshMenuItem(usize),
     /// 「合并动作」菜单的第 `n` 项（0=选文件，1=选目录）。
     MergeMenuItem(usize),
+    /// 离线渲染设置：数值项 +/-。
+    OfflineAdjust(OfflineField, i32),
+    OfflineToggle(OfflineToggle),
+    OfflineFormat,
+    OfflineEnv,
+    OfflineStart,
+    OfflineCancel,
+    /// 渲染结果预览的关闭按钮。
+    PreviewClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineField {
+    Width,
+    Height,
+    Samples,
+    Bounces,
+    Density,
+    Voxel,
+    Threshold,
+    EnvIntensity,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineToggle {
+    Adaptive,
+    Denoise,
 }
 
 /// 贴图面板里的一行：材质 + 两个按钮。绘制与命中测试共用同一份矩形。
@@ -178,6 +205,31 @@ pub struct PickView<'a> {
     pub labels: &'a [String],
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct OfflineView<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub samples: u32,
+    pub bounces: u32,
+    pub density: f32,
+    pub voxel: u32,
+    pub threshold: f32,
+    pub env_intensity: f32,
+    pub adaptive: bool,
+    pub denoise: bool,
+    pub env: &'a str,
+    pub format: &'a str,
+    pub busy: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct PreviewView<'a> {
+    pub pixels: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub title: &'a str,
+}
+
 /// 布局输入：所有会改变控件尺寸或文字的状态都从这里进。
 pub struct LayoutInput<'a> {
     pub width: u32,
@@ -202,6 +254,10 @@ pub struct LayoutInput<'a> {
     pub mesh_menu: Option<PickView<'a>>,
     /// 「合并动作」菜单；`None` 表示没打开。
     pub merge_menu: Option<PickView<'a>>,
+    /// 离线渲染设置模态框；`None` 表示没打开。
+    pub offline: Option<OfflineView<'a>>,
+    /// 渲染结果预览；`None` 表示没打开。
+    pub preview: Option<PreviewView<'a>>,
     /// 视口左上角的一行提示（「正在编辑：xxx」）；空串不画。
     pub edit_hint: &'a str,
     pub hover: Option<Hit>,
@@ -240,6 +296,19 @@ pub struct Layout {
     /// 「合并动作」菜单：整块矩形 + 每项矩形。
     pub merge_menu: Option<Rect>,
     pub merge_menu_items: Vec<Rect>,
+    /// 离线渲染设置：面板、数值行、开关、格式/环境、开始/取消。
+    pub offline: Option<Rect>,
+    pub offline_rows: Vec<(OfflineField, Rect, Rect, Rect, String)>,
+    pub offline_adaptive: Option<Rect>,
+    pub offline_denoise: Option<Rect>,
+    pub offline_format: Option<Rect>,
+    pub offline_env: Option<Rect>,
+    pub offline_start: Option<Rect>,
+    pub offline_cancel: Option<Rect>,
+    /// 渲染预览：整块矩形 + 图像区 + 关闭按钮。
+    pub preview: Option<Rect>,
+    pub preview_image: Option<Rect>,
+    pub preview_close: Option<Rect>,
     pub tex_rows: Vec<TexRowLayout>,
     pub tex_visible_rows: usize,
     pub tex_footer: Option<String>,
@@ -729,6 +798,93 @@ impl Layout {
             _ => (None, Vec::new()),
         };
 
+        let mut offline = None;
+        let mut offline_rows = Vec::new();
+        let mut offline_adaptive = None;
+        let mut offline_denoise = None;
+        let mut offline_format = None;
+        let mut offline_env = None;
+        let mut offline_start = None;
+        let mut offline_cancel = None;
+        let mut preview = None;
+        let mut preview_image = None;
+        let mut preview_close = None;
+
+        if let Some(view) = input.offline {
+            let w = (560.0 * scale).min(width - 40.0 * scale);
+            let h = (520.0 * scale).min(height - 40.0 * scale);
+            let x = (width - w) * 0.5;
+            let y = (height - h) * 0.5;
+            let panel = Rect::new(x, y, w, h);
+            offline = Some(panel);
+            let row_h = 30.0 * scale;
+            let mut cy = y + 44.0 * scale;
+            for field in [
+                OfflineField::Width,
+                OfflineField::Height,
+                OfflineField::Samples,
+                OfflineField::Bounces,
+                OfflineField::Density,
+                OfflineField::Voxel,
+                OfflineField::Threshold,
+                OfflineField::EnvIntensity,
+            ] {
+                let value = match field {
+                    OfflineField::Width => format!("{}", view.width),
+                    OfflineField::Height => format!("{}", view.height),
+                    OfflineField::Samples => format!("{}", view.samples),
+                    OfflineField::Bounces => format!("{}", view.bounces),
+                    OfflineField::Density => format!("{:.2}", view.density),
+                    OfflineField::Voxel => format!("{}", view.voxel),
+                    OfflineField::Threshold => format!("{:.3}", view.threshold),
+                    OfflineField::EnvIntensity => format!("{:.2}", view.env_intensity),
+                };
+                offline_rows.push((
+                    field,
+                    Rect::new(x + 18.0 * scale, cy, 170.0 * scale, row_h),
+                    Rect::new(x + w - 170.0 * scale, cy, 30.0 * scale, row_h),
+                    Rect::new(x + w - 52.0 * scale, cy, 30.0 * scale, row_h),
+                    value,
+                ));
+                cy += row_h + 4.0 * scale;
+            }
+            let toggle_w = (w - 36.0 * scale) * 0.5 - 5.0 * scale;
+            offline_adaptive = Some(Rect::new(x + 18.0 * scale, cy, toggle_w, row_h));
+            offline_denoise = Some(Rect::new(
+                x + 18.0 * scale + toggle_w + 10.0 * scale,
+                cy,
+                toggle_w,
+                row_h,
+            ));
+            cy += row_h + 6.0 * scale;
+            offline_format = Some(Rect::new(x + 18.0 * scale, cy, toggle_w, row_h));
+            offline_env = Some(Rect::new(
+                x + 18.0 * scale + toggle_w + 10.0 * scale,
+                cy,
+                toggle_w,
+                row_h,
+            ));
+            cy += row_h + 10.0 * scale;
+            offline_start = Some(Rect::new(x + w - 210.0 * scale, cy, 90.0 * scale, row_h));
+            offline_cancel = Some(Rect::new(x + w - 110.0 * scale, cy, 90.0 * scale, row_h));
+        }
+
+        if let Some(view) = input.preview {
+            let w = (width - 80.0 * scale).max(200.0);
+            let h = (height - 100.0 * scale).max(160.0);
+            let x = (width - w) * 0.5;
+            let y = (height - h) * 0.5;
+            preview = Some(Rect::new(x, y, w, h));
+            preview_image = Some(Rect::new(
+                x + 12.0 * scale,
+                y + 38.0 * scale,
+                w - 24.0 * scale,
+                h - 86.0 * scale,
+            ));
+            preview_close = Some(Rect::new(x + w - 100.0 * scale, y + h - 38.0 * scale, 84.0 * scale, 26.0 * scale));
+            let _ = view;
+        }
+
         Layout {
             width,
             height,
@@ -755,6 +911,17 @@ impl Layout {
             mesh_menu_items,
             merge_menu,
             merge_menu_items,
+            offline,
+            offline_rows,
+            offline_adaptive,
+            offline_denoise,
+            offline_format,
+            offline_env,
+            offline_start,
+            offline_cancel,
+            preview,
+            preview_image,
+            preview_close,
             tex_rows,
             tex_visible_rows,
             tex_footer,
@@ -777,6 +944,47 @@ impl Layout {
         // 视口之外一律不命中：鼠标拖出窗口再松开、或高 DPI 下的负坐标，都不该算
         // 点中了某个按钮（`CursorMoved` 会把出界坐标原样带进来）。
         if !(0.0..=self.width).contains(&x) || !(0.0..=self.height).contains(&y) {
+            return None;
+        }
+        if let Some(preview) = self.preview {
+            if self.preview_close.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::PreviewClose);
+            }
+            if preview.contains(x, y) {
+                return None;
+            }
+            return None;
+        }
+        if let Some(offline) = self.offline {
+            if !offline.contains(x, y) {
+                return None;
+            }
+            for (field, _, minus, plus, _) in &self.offline_rows {
+                if minus.contains(x, y) {
+                    return Some(Hit::OfflineAdjust(*field, -1));
+                }
+                if plus.contains(x, y) {
+                    return Some(Hit::OfflineAdjust(*field, 1));
+                }
+            }
+            if self.offline_adaptive.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::OfflineToggle(OfflineToggle::Adaptive));
+            }
+            if self.offline_denoise.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::OfflineToggle(OfflineToggle::Denoise));
+            }
+            if self.offline_format.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::OfflineFormat);
+            }
+            if self.offline_env.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::OfflineEnv);
+            }
+            if self.offline_start.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::OfflineStart);
+            }
+            if self.offline_cancel.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::OfflineCancel);
+            }
             return None;
         }
         for (index, rect) in self.popup_items.iter().enumerate() {
@@ -1056,6 +1264,37 @@ impl Canvas {
             self.owned.push(font);
         }
         font
+    }
+
+    /// 把 RGBA 预览图最近邻缩放到 rect，写进 DIB（BGRA 顺序）。
+    fn blit_rgba(&self, pixels: &[u8], src_w: u32, src_h: u32, dest: Rect) {
+        if pixels.len() < (src_w * src_h * 4) as usize || dest.w <= 0.0 || dest.h <= 0.0 {
+            return;
+        }
+        let x0 = dest.x.max(0.0) as u32;
+        let y0 = dest.y.max(0.0) as u32;
+        let x1 = ((dest.x + dest.w) as u32).min(self.width);
+        let y1 = ((dest.y + dest.h) as u32).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let scale_x = src_w as f32 / dest.w.max(1.0);
+        let scale_y = src_h as f32 / dest.h.max(1.0);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let sx = (((x as f32 - dest.x) * scale_x) as u32).min(src_w - 1);
+                let sy = (((y as f32 - dest.y) * scale_y) as u32).min(src_h - 1);
+                let src = ((sy * src_w + sx) * 4) as usize;
+                let dst = ((y * self.width + x) * 4) as usize;
+                unsafe {
+                    let bits = self.bits.add(dst);
+                    *bits.add(0) = pixels[src + 2];
+                    *bits.add(1) = pixels[src + 1];
+                    *bits.add(2) = pixels[src];
+                    *bits.add(3) = 255;
+                }
+            }
+        }
     }
 
     fn text(&self, font: isize, rect: Rect, text: &str, color: u32, center: bool) {
@@ -1636,6 +1875,103 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(rect);
     }
 
+    // ---- 离线渲染设置（模态，画在最上层）----
+    if let (Some(panel), Some(view)) = (layout.offline, input.offline) {
+        canvas.fill(panel, PANEL_BG);
+        canvas.fill(
+            Rect::new(panel.x, panel.y, panel.w, 34.0 * scale),
+            TOOLBAR_BG,
+        );
+        canvas.text(
+            font,
+            Rect::new(panel.x + 16.0 * scale, panel.y, panel.w - 32.0 * scale, 34.0 * scale),
+            "离线路径追踪设置",
+            TEXT,
+            false,
+        );
+        for (field, label, minus, plus, value) in &layout.offline_rows {
+            let name = match field {
+                OfflineField::Width => "宽度",
+                OfflineField::Height => "高度",
+                OfflineField::Samples => "采样数",
+                OfflineField::Bounces => "反弹次数",
+                OfflineField::Density => "密度",
+                OfflineField::Voxel => "体素分辨率",
+                OfflineField::Threshold => "自适应阈值",
+                OfflineField::EnvIntensity => "环境强度",
+            };
+            canvas.text(small, *label, name, TEXT_DIM, false);
+            for (rect, sign) in [(minus, "-"), (plus, "+")] {
+                let hovered = layout.hover == Some(Hit::OfflineAdjust(*field, if sign == "-" { -1 } else { 1 }));
+                canvas.fill(*rect, if hovered { BTN_HOVER } else { BTN_BG });
+                canvas.text(small, *rect, sign, TEXT, true);
+                masks.push(*rect);
+            }
+            let value_rect = Rect::new(
+                minus.x + minus.w + 6.0 * scale,
+                minus.y,
+                (plus.x - minus.x - minus.w - 12.0 * scale).max(20.0 * scale),
+                minus.h,
+            );
+            canvas.text(small, value_rect, value, TEXT, false);
+        }
+        if let Some(rect) = layout.offline_adaptive {
+            canvas.fill(rect, if view.adaptive { BTN_ACCENT } else { BTN_BG });
+            canvas.text(small, rect, if view.adaptive { "自适应：开" } else { "自适应：关" }, TEXT, true);
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.offline_denoise {
+            canvas.fill(rect, if view.denoise { BTN_ACCENT } else { BTN_BG });
+            canvas.text(small, rect, if view.denoise { "去噪：开" } else { "去噪：关" }, TEXT, true);
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.offline_format {
+            canvas.fill(rect, BTN_BG);
+            canvas.text(small, rect, &format!("格式：{}", view.format), TEXT, true);
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.offline_env {
+            canvas.fill(rect, BTN_BG);
+            canvas.text(small, rect, &format!("环境：{}", view.env), TEXT, true);
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.offline_start {
+            canvas.fill(rect, if view.busy { BTN_PRESS } else { BTN_ACCENT });
+            canvas.text(small, rect, if view.busy { "渲染中…" } else { "开始渲染" }, TEXT, true);
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.offline_cancel {
+            canvas.fill(rect, BTN_BG);
+            canvas.text(small, rect, "取消", TEXT, true);
+            masks.push(rect);
+        }
+        masks.push(panel);
+    }
+
+    // ---- 渲染结果预览（模态）----
+    if let (Some(panel), Some(view)) = (layout.preview, input.preview) {
+        canvas.fill(panel, PANEL_BG);
+        canvas.text(
+            font,
+            Rect::new(panel.x + 16.0 * scale, panel.y, panel.w - 32.0 * scale, 32.0 * scale),
+            view.title,
+            TEXT,
+            false,
+        );
+        if let Some(image_rect) = layout.preview_image {
+            canvas.fill(image_rect, 0x0010_0c0a);
+            canvas.blit_rgba(view.pixels, view.width, view.height, image_rect);
+            masks.push(image_rect);
+        }
+        if let Some(close) = layout.preview_close {
+            let hovered = layout.hover == Some(Hit::PreviewClose);
+            canvas.fill(close, if hovered { BTN_HOVER } else { BTN_BG });
+            canvas.text(small, close, "关闭", TEXT, true);
+            masks.push(close);
+        }
+        masks.push(panel);
+    }
+
     let width = canvas.width;
     let height = canvas.height;
     Some((width, height, canvas.finish(&masks)))
@@ -1727,10 +2063,69 @@ mod tests {
             pick: None,
             mesh_menu: None,
             merge_menu: None,
+            offline: None,
+            preview: None,
             edit_hint: "",
             hover: None,
             pressed: None,
         }
+    }
+
+    #[test]
+    fn offline_settings_modal_hits_all_controls() {
+        let names = labels(0);
+        let mut state = sample(&names, false);
+        state.offline = Some(OfflineView {
+            width: 512,
+            height: 512,
+            samples: 256,
+            bounces: 16,
+            density: 0.45,
+            voxel: 48,
+            threshold: 0.02,
+            env_intensity: 1.0,
+            adaptive: true,
+            denoise: true,
+            env: "无",
+            format: "EXR",
+            busy: false,
+        });
+        let layout = Layout::compute(&state);
+        assert_eq!(layout.offline_rows.len(), 8);
+        let (field, _, minus, plus, _) = &layout.offline_rows[0];
+        assert_eq!(*field, OfflineField::Width);
+        assert_eq!(
+            layout.hit(minus.x + 2.0, minus.y + 2.0),
+            Some(Hit::OfflineAdjust(OfflineField::Width, -1))
+        );
+        assert_eq!(
+            layout.hit(plus.x + 2.0, plus.y + 2.0),
+            Some(Hit::OfflineAdjust(OfflineField::Width, 1))
+        );
+        assert!(layout.offline_start.is_some());
+        assert!(layout.offline_cancel.is_some());
+        assert_eq!(layout.hit(1.0, 1.0), None, "模态框外不应命中底层按钮");
+    }
+
+    #[test]
+    fn preview_modal_has_image_and_close() {
+        let names = labels(0);
+        let mut state = sample(&names, false);
+        let pixels = vec![255u8; 4 * 4 * 4];
+        state.preview = Some(PreviewView {
+            pixels: &pixels,
+            width: 4,
+            height: 4,
+            title: "预览",
+        });
+        let layout = Layout::compute(&state);
+        assert!(layout.preview.is_some());
+        assert!(layout.preview_image.is_some());
+        let close = layout.preview_close.expect("关闭按钮");
+        assert_eq!(
+            layout.hit(close.x + 2.0, close.y + 2.0),
+            Some(Hit::PreviewClose)
+        );
     }
 
     #[test]

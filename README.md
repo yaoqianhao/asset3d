@@ -449,9 +449,15 @@ cargo run --release --bin asset3d-pathtrace -- `
 dist\asset3d-pathtrace.exe model.glb --out model.png --env studio.hdr --env-intensity 1.2
 ```
 
-GUI 里也可以直接用：工具条 **离线渲染** → 选 `.exr` 或 `.png` 输出路径。它会用
-当前内存里的文档（含已配贴图/隐藏网格）在后台线程渲染 512×512 / 256 spp /
-16 bounces，完成后状态条显示路径；渲染期间 UI 不冻结。
+GUI 里也可以直接用：工具条 **离线渲染** 打开设置模态框，可调：
+
+- 宽/高、采样数、反弹次数
+- 异质密度、体素分辨率、自适应阈值
+- 自适应/去噪开关
+- 输出格式 EXR/PNG、HDR 环境路径与环境强度
+
+设置完成后在后台线程渲染当前内存文档（含已配贴图/隐藏网格），不冻结视口；
+完成后自动弹出渲染结果预览，可关闭回到场景，状态条同时显示输出路径。
 
 - BVH + 蒙特卡洛路径追踪；`KHR_materials_scatter` 在闭合体积内做多次散射 BSSRDF，不再走 4 层屏幕剥离。
 - **纹理采样**：baseColor / occlusion / thickness 贴图（sRGB→线性、双线性、wrap）。
