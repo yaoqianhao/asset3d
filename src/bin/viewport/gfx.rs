@@ -447,6 +447,7 @@ impl Gfx {
                 texture_entry(7),
                 texture_entry(8),
                 texture_entry(9),
+                texture_entry(10),
             ],
         });
 
@@ -532,6 +533,10 @@ impl Gfx {
                     },
                     wgpu::BindGroupEntry {
                         binding: 9,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 10,
                         resource: wgpu::BindingResource::TextureView(&white_view),
                     },
                 ],
@@ -1685,6 +1690,7 @@ impl Gfx {
                     let occlusion = upload(&material.occlusion, false);
                     let emissive = upload(&material.emissive_texture, true);
                     let thickness = upload(&material.thickness_texture, false);
+                    let transmission = upload(&material.transmission_texture, false);
                     // 没贴图就绑兜底：白 × 系数 = 只用系数，平法线 = 不扰动法线，
                     // 黑 = 没有自发光。
                     let base_view = base.as_ref().unwrap_or(&self.white_view);
@@ -1695,6 +1701,7 @@ impl Gfx {
                     let occlusion_view = occlusion.as_ref().unwrap_or(&self.white_view);
                     let emissive_view = emissive.as_ref().unwrap_or(&self.black_view);
                     let thickness_view = thickness.as_ref().unwrap_or(&self.white_view);
+                    let transmission_view = transmission.as_ref().unwrap_or(&self.white_view);
                     let bind = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         // 用材质名做调试标签：抓帧（RenderDoc / PIX）时能直接看出
                         // 哪一段是哪个材质，比 20 个同名 "material-bind" 强。
@@ -1744,6 +1751,10 @@ impl Gfx {
                             wgpu::BindGroupEntry {
                                 binding: 9,
                                 resource: wgpu::BindingResource::TextureView(thickness_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 10,
+                                resource: wgpu::BindingResource::TextureView(transmission_view),
                             },
                         ],
                     }));

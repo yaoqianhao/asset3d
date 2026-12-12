@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：CompareDispersion 玻璃球无法正确显示
+
+- 根因：`CompareDispersion` 用 `transmissionTexture` 控制透射，旧视口只读 `transmissionFactor`；且透射分支只采样背景，不画基色/Fresnel，球体直接融进棋盘。
+- `AirMaterialExtension` 新增 `transmission_texture`，`Material`/`material_layout` 增加对应绑定与采样。
+- 透射着色改为：`transmissionTexture` R 通道遮罩 × `transmissionFactor`，遮罩为 0 的区域回混基色；几何法线用于玻璃切面折射，normal 贴图存在时仍用于热浪；加入 Fresnel、IOR 折射强度与 RGB 色散采样。
+- `CompareDispersion` 左侧无 Dispersion、右侧有 Dispersion 的差异现在可见，源文件与回读 AIR 截图像素一致。
+
 ### 新增：离线 CPU 路径追踪 BSSRDF
 
 - 新 CLI `asset3d-pathtrace <asset> --out <png> [--samples N] [--bounces N] [--width N] [--height N] [--density 0..1] [--env env.hdr] [--env-intensity N] [--no-denoise]`。

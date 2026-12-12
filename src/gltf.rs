@@ -243,6 +243,11 @@ pub fn import(
             volume.and_then(|ext| ext.get("thicknessTexture")),
             &texture_of_image,
         );
+        let transmission_texture = resolve_texture(
+            &g,
+            extensions.and_then(|ext| ext.pointer("/KHR_materials_transmission/transmissionTexture")),
+            &texture_of_image,
+        );
         let scatter = extensions
             .and_then(|ext| ext.pointer("/KHR_materials_scatter/scatterStrengthFactor"))
             .and_then(Value::as_f64)
@@ -289,6 +294,7 @@ pub fn import(
                 transmission,
                 thickness,
                 thickness_texture,
+                transmission_texture,
                 scatter,
                 scatter_color,
                 scatter_anisotropy,

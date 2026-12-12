@@ -65,6 +65,7 @@ struct Material {
 @group(1) @binding(7) var occlusion_tex: texture_2d<f32>;
 @group(1) @binding(8) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(9) var thickness_tex: texture_2d<f32>;
+@group(1) @binding(10) var transmission_tex: texture_2d<f32>;
 // 全体关节矩阵，按顶点里的索引随机访问。运行时长度数组，容量由缓冲大小决定。
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 // 透射 pass 专用：不透明场景的屏幕颜色。
@@ -288,22 +289,57 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
     let uv_normal = transform_uv(in.uv, 1u);
     let uv_thickness = transform_uv(in.uv, 7u);
     let normal = textureSample(normal_tex, samp, uv_normal).xyz * 2.0 - vec3<f32>(1.0);
-    var thickness = 0.0;
+    var thickness = clamp(m.volume.y, 0.0, 1.0);
     if (m.flags2.w > 0.5) {
         thickness = clamp(textureSample(thickness_tex, samp, uv_thickness).r, 0.0, 1.0);
     }
-    // 偏移以屏幕比例计；0.004 是极轻的底噪，thickness 让中心热浪明显、边缘收敛。
-    let strength = 0.010 + thickness * (0.045 + clamp(m.volume.y * 10.0, 0.0, 1.0) * 0.045);
+
+    // transmissionTexture 的 R 通道是透射遮罩：黑色的地方保持基色（例如 logo）。
+    let raw_mask = textureSample(transmission_tex, samp, in.uv).r;
+    let transmission = clamp(m.volume.x * raw_mask, 0.0, 1.0);
+
+    var n = normalize(in.normal);
+    let v = normalize(u.camera_pos.xyz - in.world);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    let ior = clamp(m.volume.z, 1.0, 2.5);
+    let ior_scale = clamp((ior - 1.0) * 0.7, 0.0, 1.5);
+    let strength = (0.006 + thickness * 0.05) * ior_scale;
     let dims = vec2<f32>(textureDimensions(scene_tex));
     let screen = in.clip.xy / dims;
-    // 屏幕 y 向下、切线空间 y 向上，所以 y 取反；越界一律夹到边缘。
-    let offset = vec2<f32>(normal.x, -normal.y) * strength;
-    let refracted = textureSample(
-        scene_tex,
-        scene_sampler,
-        clamp(screen + offset, vec2<f32>(0.002), vec2<f32>(0.998)),
+    // 有法线贴图时用贴图制造热浪；没有法线贴图的玻璃球用几何法线，
+    // 每个切面折射方向不同，才会出现样本里的多面体玻璃。
+    var surface = n.xy;
+    if (m.flags.y > 0.5) {
+        surface = normal.xy;
+    }
+    let offset = vec2<f32>(surface.x, -surface.y) * strength;
+
+    // 色散：R/G/B 用不同折射偏移采样；dispersion=0 时三通道重合。
+    let spread = (0.01 + clamp(m.volume.w, 0.0, 5.0) * 0.04) * ior_scale;
+    let uv_r = clamp(screen + offset * (1.0 + spread), vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_g = clamp(screen + offset, vec2<f32>(0.002), vec2<f32>(0.998));
+    let uv_b = clamp(screen + offset * (1.0 - spread), vec2<f32>(0.002), vec2<f32>(0.998));
+    let refracted = vec3<f32>(
+        textureSample(scene_tex, scene_sampler, uv_r).r,
+        textureSample(scene_tex, scene_sampler, uv_g).g,
+        textureSample(scene_tex, scene_sampler, uv_b).b,
     );
-    return vec4<f32>(refracted.rgb, 1.0);
+
+    var base = m.base_color.rgb;
+    if (m.flags.x > 0.5) {
+        base = base * textureSample(base_tex, samp, transform_uv(in.uv, 0u)).rgb;
+    }
+    let ndv = max(dot(n, v), 1e-4);
+    let f0 = pow((ior - 1.0) / (ior + 1.0), 2.0);
+    let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
+    let specular = vec3<f32>(fresnel * 0.8 + pow(1.0 - ndv, 4.0) * 0.12);
+
+    // 透射区显示折射背景，遮罩 0 区保持基色；Fresnel 让玻璃球始终有轮廓。
+    var color = mix(base, refracted, transmission);
+    color = color + specular;
+    return vec4<f32>(color, 1.0);
 }
 
 /// 扩散预通道：只输出散射源颜色 + 覆盖掩码，不在这里做方向光。

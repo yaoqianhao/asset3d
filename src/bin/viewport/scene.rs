@@ -93,6 +93,8 @@ pub struct Material {
     /// `KHR_materials_volume.thicknessFactor`。
     pub thickness: f32,
     pub thickness_texture: Option<Arc<TexImage>>,
+    /// `KHR_materials_transmission.transmissionTexture`；R 通道控制透射。
+    pub transmission_texture: Option<Arc<TexImage>>,
     /// `KHR_materials_scatter.scatterStrengthFactor`。
     pub scatter: f32,
     /// `KHR_materials_scatter.multiscatterColorFactor`。
@@ -218,6 +220,7 @@ impl Material {
             transmission: 0.0,
             thickness: 0.0,
             thickness_texture: None,
+            transmission_texture: None,
             scatter: 0.0,
             scatter_color: [0.0, 0.0, 0.0],
             scatter_anisotropy: 0.0,
@@ -1596,6 +1599,7 @@ fn material_of(
         .iter()
         .find(|extension| extension.material == index);
     let thickness_texture = load(extension.and_then(|extension| extension.thickness_texture));
+    let transmission_texture = load(extension.and_then(|extension| extension.transmission_texture));
 
     // 强度与系数一律收口到合法区间：坏数据不该让整块面变黑或爆白。
     let scale = |value: f32| {
@@ -1653,6 +1657,7 @@ fn material_of(
             .map(|extension| extension.thickness.max(0.0))
             .unwrap_or(0.0),
         thickness_texture,
+        transmission_texture,
         scatter: extension
             .map(|extension| extension.scatter.max(0.0))
             .unwrap_or(0.0),

@@ -401,6 +401,9 @@ pub struct AirMaterialExtension {
     pub thickness: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_texture: Option<u32>,
+    /// `KHR_materials_transmission.transmissionTexture`（R 通道透射遮罩）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transmission_texture: Option<u32>,
     /// `KHR_materials_scatter.scatterStrengthFactor`。
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub scatter: f32,
