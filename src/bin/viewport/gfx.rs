@@ -1771,11 +1771,10 @@ impl Gfx {
                 bind,
                 mesh: part.mesh,
                 node: part.node,
-                // scatter 材质也走这条离屏透射 pass：着色器按 volume2.x 分支到
-                // 体积散射着色，而不是像 HeatDome 那样只采样折射背景。
-                transmission: part.material.transmission > 0.01
-                    && (part.material.thickness > 0.0
-                        || part.material.thickness_texture.is_some()),
+                // 透射材质都走这条离屏 pass。厚度/体积是可选增强，不能作为
+                // 判定条件：ChronographWatch 的表镜只有 transmissionFactor=1、
+                // 没有 KHR_materials_volume，要求 thickness 会把它误画成不透明灰玻璃。
+                transmission: part.material.transmission > 0.01,
                 scatter: part.material.scatter > 1e-4,
             });
         }

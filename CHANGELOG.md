@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：ChronographWatch 表镜显示为灰色
+
+- 根因：`Glass Face` 只有 `KHR_materials_transmission.transmissionFactor: 1`，没有 `KHR_materials_volume`/thickness；`GpuPart.transmission` 之前要求 thickness > 0 或厚度贴图，玻璃表镜因此被当不透明材质画成灰面。
+- 透射判定改为只看 `transmissionFactor > 0.01`；厚度/体积成为可选增强，不再作为进入透射 pass 的门槛。
+- 表镜现在透明，表盘/指针可见；源文件与回读 AIR 截图逐像素一致。
+
 ### 修复：CompareDispersion 玻璃球无法正确显示
 
 - 根因：`CompareDispersion` 用 `transmissionTexture` 控制透射，旧视口只读 `transmissionFactor`；且透射分支只采样背景，不画基色/Fresnel，球体直接融进棋盘。
