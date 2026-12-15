@@ -95,6 +95,8 @@ pub struct Material {
     pub thickness_texture: Option<Arc<TexImage>>,
     /// `KHR_materials_transmission.transmissionTexture`；R 通道控制透射。
     pub transmission_texture: Option<Arc<TexImage>>,
+    /// glTF `alphaMode: BLEND`，由透明混合 pass 绘制。
+    pub alpha_blend: bool,
     /// `KHR_materials_scatter.scatterStrengthFactor`。
     pub scatter: f32,
     /// `KHR_materials_scatter.multiscatterColorFactor`。
@@ -221,6 +223,7 @@ impl Material {
             thickness: 0.0,
             thickness_texture: None,
             transmission_texture: None,
+            alpha_blend: false,
             scatter: 0.0,
             scatter_color: [0.0, 0.0, 0.0],
             scatter_anisotropy: 0.0,
@@ -1658,6 +1661,7 @@ fn material_of(
             .unwrap_or(0.0),
         thickness_texture,
         transmission_texture,
+        alpha_blend: extension.map(|extension| extension.alpha_blend).unwrap_or(false),
         scatter: extension
             .map(|extension| extension.scatter.max(0.0))
             .unwrap_or(0.0),
@@ -1696,9 +1700,7 @@ fn normalize_base_color(material: &AirMaterial) -> [f32; 4] {
         }
         *channel = channel.clamp(0.0, 1.0);
     }
-    // alpha 未做透明排序，先当不透明处理：半透明资产按 1.0 画，至少不会出现
-    // 「黑洞」或前后遮挡乱序。
-    color[3] = 1.0;
+    // alpha 保留给 alphaMode: BLEND 的透明管线；不透明管线本来就不读取它。
     color
 }
 
@@ -2259,7 +2261,7 @@ mod tests {
             base_color: [f32::NAN, 2.0, -1.0, 0.2],
             ..Default::default()
         });
-        assert_eq!(color, [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(color, [1.0, 1.0, 0.0, 0.2]);
     }
 
     /// 同目录内的相对 uri 可读，越界 / 远程 / data: 一律拒。

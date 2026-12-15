@@ -425,6 +425,13 @@ pub struct AirMaterialExtension {
     /// `KHR_materials_dispersion.dispersion`。
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub dispersion: f32,
+    /// glTF `alphaMode: BLEND`：走透明混合 pass，基色贴图的 alpha 生效。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alpha_blend: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 fn default_attenuation_color() -> [f32; 3] {

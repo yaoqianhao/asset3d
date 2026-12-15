@@ -291,7 +291,8 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
     let normal = textureSample(normal_tex, samp, uv_normal).xyz * 2.0 - vec3<f32>(1.0);
     var thickness = clamp(m.volume.y, 0.0, 1.0);
     if (m.flags2.w > 0.5) {
-        thickness = clamp(textureSample(thickness_tex, samp, uv_thickness).r, 0.0, 1.0);
+        // glTF：thicknessTexture 的 G 通道乘 thicknessFactor。
+        thickness = clamp(textureSample(thickness_tex, samp, uv_thickness).g * m.volume.y, 0.0, 1.0);
     }
 
     // transmissionTexture 的 R 通道是透射遮罩：黑色的地方保持基色（例如 logo）。
@@ -336,10 +337,54 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndv, 5.0);
     let specular = vec3<f32>(fresnel * 0.8 + pow(1.0 - ndv, 4.0) * 0.12);
 
+    // Beer-Lambert 体积吸收：attenuationDistance=0 表示不吸收。
+    var absorb = vec3<f32>(1.0);
+    let attenuation_distance = m.volume2.z;
+    if (attenuation_distance > 1e-4) {
+        let path = thickness / attenuation_distance;
+        absorb = pow(clamp(m.attenuation_color.rgb, vec3<f32>(0.001), vec3<f32>(1.0)), vec3<f32>(path));
+    }
+
     // 透射区显示折射背景，遮罩 0 区保持基色；Fresnel 让玻璃球始终有轮廓。
-    var color = mix(base, refracted, transmission);
-    color = color + specular;
+    var color = mix(base, refracted * absorb, transmission);
+    var emissive = m.emissive.rgb;
+    if (m.flags2.z > 0.5) {
+        emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 6u)).rgb;
+    }
+    color = color + specular + emissive * 2.0;
     return vec4<f32>(color, 1.0);
+}
+
+/// alphaMode: BLEND 的透明混合分支：基色贴图的 alpha 决定覆盖率，
+/// 颜色做轻量 PBR + 自发光，管线用 ALPHA_BLENDING 且不写深度。
+@fragment
+fn fs_alpha(in: VsOut) -> @location(0) vec4<f32> {
+    let uv_base = transform_uv(in.uv, 0u);
+    var base = m.base_color;
+    if (m.flags.x > 0.5) {
+        base = base * textureSample(base_tex, samp, uv_base);
+    }
+    var n = normalize(in.normal);
+    let v = normalize(u.camera_pos.xyz - in.world);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    let l = normalize(u.light.xyz);
+    let ndl = max(dot(n, l), 0.0);
+    let ndv = max(dot(n, v), 1e-4);
+    let metallic = clamp(m.params.x, 0.0, 1.0);
+    let albedo = base.rgb;
+    let diffuse = albedo * (1.0 - metallic) / 3.14159265;
+    var emissive = m.emissive.rgb;
+    if (m.flags2.z > 0.5) {
+        emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 2u)).rgb;
+    }
+    let direct = diffuse * vec3<f32>(1.0) * 2.4 * ndl;
+    let ambient = albedo * (1.0 - metallic) * 0.35;
+    let rim = pow(1.0 - ndv, 3.0) * 0.08;
+    var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
+    color = color / (color + vec3<f32>(1.0));
+    return vec4<f32>(color, clamp(base.a, 0.0, 1.0));
 }
 
 /// 扩散预通道：只输出散射源颜色 + 覆盖掩码，不在这里做方向光。

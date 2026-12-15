@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：CompareTransmission / CompareVolume 未达预期
+
+- `alphaMode: BLEND` 此前被忽略，CompareTransmission 左侧 alpha 球被画成不透明；`AirMaterialExtension` 新增 `alpha_blend`，GUI 增加独立透明混合管线（ALPHA_BLENDING、不写深度），基色贴图 alpha 与 baseColorFactor 生效。
+- `KHR_materials_volume.thicknessTexture` 的厚度在 **G 通道**，旧 shader 取 R 导致厚度恒为 0；改为 G 后 CompareVolume 右侧出现绿色 Beer-Lambert 吸收。
+- 透射着色补充 emissive 贴图，CompareTransmission/CompareVolume 的 glTF logo 可见。
+- 源文件与回读 AIR 截图逐像素一致（MAE 0）。
+
 ### 修复：ChronographWatch 表镜显示为灰色
 
 - 根因：`Glass Face` 只有 `KHR_materials_transmission.transmissionFactor: 1`，没有 `KHR_materials_volume`/thickness；`GpuPart.transmission` 之前要求 thickness > 0 或厚度贴图，玻璃表镜因此被当不透明材质画成灰面。

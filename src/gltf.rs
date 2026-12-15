@@ -285,10 +285,19 @@ pub fn import(
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             .max(0.0) as f32;
+        let alpha_blend = material
+            .get("alphaMode")
+            .and_then(Value::as_str)
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("BLEND"));
         if scatter > 0.0 {
             scatter_materials += 1;
         }
-        if transmission > 0.0 || thickness > 0.0 || thickness_texture.is_some() || scatter > 0.0 {
+        if transmission > 0.0
+            || thickness > 0.0
+            || thickness_texture.is_some()
+            || scatter > 0.0
+            || alpha_blend
+        {
             doc.material_extensions.push(crate::air::AirMaterialExtension {
                 material: material_index as u32,
                 transmission,
@@ -302,6 +311,7 @@ pub fn import(
                 attenuation_distance,
                 ior,
                 dispersion,
+                alpha_blend,
             });
         }
     }

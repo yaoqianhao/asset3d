@@ -159,6 +159,8 @@ struct GpuPart {
     transmission: bool,
     /// `KHR_materials_scatter`：走独立的扩散预通道/模糊/合成。
     scatter: bool,
+    /// glTF `alphaMode: BLEND`：走透明混合 pass。
+    alpha_blend: bool,
 }
 
 /// 上传到 GPU 的一份场景。
@@ -263,6 +265,8 @@ pub struct Gfx {
     scene_color_bind: wgpu::BindGroup,
     scene_sampler: wgpu::Sampler,
     transmission_pipeline: wgpu::RenderPipeline,
+    /// `alphaMode: BLEND` 的透明混合管线（不写深度）。
+    alpha_pipeline: wgpu::RenderPipeline,
     /// 透射/散射材质的深度预通道：只写深度，保证颜色阶段每个像素只画最近的一层。
     transmission_depth_pipeline: wgpu::RenderPipeline,
     /// 深度剥离 + 扩散：每层颜色/深度，积分后再做可分离模糊。
@@ -1004,6 +1008,56 @@ impl Gfx {
             cache: None,
         });
 
+        let alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("asset3d-viewport-alpha-pipeline"),
+            layout: Some(&transmission_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x4, offset: 32, shader_location: 3 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 4 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_alpha",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let transmission_depth_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("asset3d-viewport-transmission-depth-layout"),
@@ -1501,6 +1555,7 @@ impl Gfx {
             scene_color_bind,
             scene_sampler,
             transmission_pipeline,
+            alpha_pipeline,
             transmission_depth_pipeline,
             peel_pipeline,
             peel_depth_layout,
@@ -1776,6 +1831,7 @@ impl Gfx {
                 // 没有 KHR_materials_volume，要求 thickness 会把它误画成不透明灰玻璃。
                 transmission: part.material.transmission > 0.01,
                 scatter: part.material.scatter > 1e-4,
+                alpha_blend: part.material.alpha_blend,
             });
         }
 
@@ -2331,6 +2387,7 @@ impl Gfx {
                     // 不重传缓冲。几十个材质的资产也就是几十次切换，肉眼无感。
                     for part in &scene.parts {
                         if part.transmission
+                            || part.alpha_blend
                             || self.hidden_meshes.contains(&part.mesh)
                             || !scene
                                 .node_visible
@@ -2587,6 +2644,36 @@ impl Gfx {
                     for part in &scene.parts {
                         if !part.transmission
                             || part.scatter
+                            || self.hidden_meshes.contains(&part.mesh)
+                            || !scene
+                                .node_visible
+                                .get(part.node as usize)
+                                .copied()
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                        pass.draw_indexed(
+                            part.index_start..part.index_start + part.index_count,
+                            0,
+                            0..1,
+                        );
+                    }
+                }
+            }
+            // alphaMode: BLEND：不写深度、源 alpha 混合，画在不透明场景之后。
+            if let Some(scene) = &self.scene {
+                let has_alpha = scene.parts.iter().any(|part| part.alpha_blend);
+                if has_alpha {
+                    pass.set_pipeline(&self.alpha_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(2, &scene.bones, &[]);
+                    pass.set_bind_group(3, &self.scene_color_bind, &[]);
+                    pass.set_vertex_buffer(0, scene.vertices.slice(..));
+                    pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    for part in &scene.parts {
+                        if !part.alpha_blend
                             || self.hidden_meshes.contains(&part.mesh)
                             || !scene
                                 .node_visible
