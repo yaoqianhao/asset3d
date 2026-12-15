@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：Suzanne 眼睛颜色不对
+
+- 根因：Suzanne 的眼睛是金属材质（MR 贴图 B=1、G=0.2），且 AO 通道为 0；旧视口没有环境反射项，金属失去漫反射后只剩黑色。
+- 增加程序化天空/地面环境反射，按 Fresnel 与粗糙度加权；环境高光不被 AO 清零，避免金属在背光面直接死黑。
+- 眼睛恢复为基色贴图中的黄色，源文件与回读 AIR 在镜头稳定后逐像素一致。
+
 ### 修复：CompareTransmission / CompareVolume 未达预期
 
 - `alphaMode: BLEND` 此前被忽略，CompareTransmission 左侧 alpha 球被画成不透明；`AirMaterialExtension` 新增 `alpha_blend`，GUI 增加独立透明混合管线（ALPHA_BLENDING、不写深度），基色贴图 alpha 与 baseColorFactor 生效。

@@ -264,8 +264,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light_color = vec3<f32>(1.0) * 2.4;
     let diffuse = albedo * (1.0 - metallic) * (1.0 / PI);
     let direct = (diffuse + spec) * light_color * ndl;
+    // 程序化环境反射：金属没有漫反射，只靠方向光时背光面会变成死黑
+    // （Suzanne 的眼睛、金戒指等样本会失去基色）。用天空/地面渐变 + 高光方向
+    // 近似一张简单环境图，按 Fresnel 和粗糙度衰减后叠进去。
+    let r = reflect(-v, n);
+    let sky = mix(vec3<f32>(0.10, 0.12, 0.16), vec3<f32>(0.72, 0.78, 0.88), clamp(r.y * 0.5 + 0.5, 0.0, 1.0));
+    let env_sun = pow(max(r.y, 0.0), 4.0) * vec3<f32>(1.1, 0.95, 0.75);
+    let env_color = sky + env_sun;
+    let env_fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
+    let env_spec = env_color * env_fresnel * (1.0 - roughness * 0.75) * 0.65;
     // 环境项给到 0.35：纯方向光下背光面全是死黑，资产细节看不出来；被 AO 压暗。
-    let ambient = albedo * (1.0 - metallic) * 0.35 * occlusion;
+    let ambient = albedo * (1.0 - metallic) * 0.35 * occlusion + env_spec;
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
     let rim = pow(1.0 - ndv, 3.0) * 0.10;
 
