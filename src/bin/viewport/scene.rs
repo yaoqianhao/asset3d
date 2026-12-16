@@ -97,6 +97,12 @@ pub struct Material {
     pub transmission_texture: Option<Arc<TexImage>>,
     /// glTF `alphaMode: BLEND`，由透明混合 pass 绘制。
     pub alpha_blend: bool,
+    /// `KHR_materials_specular`：介电 F0 的颜色/强度因子。
+    pub specular_factor: f32,
+    pub specular_color: [f32; 3],
+    /// `KHR_materials_sheen`：掠射角丝光颜色/粗糙度。
+    pub sheen_color: [f32; 3],
+    pub sheen_roughness: f32,
     /// `KHR_materials_scatter.scatterStrengthFactor`。
     pub scatter: f32,
     /// `KHR_materials_scatter.multiscatterColorFactor`。
@@ -224,6 +230,10 @@ impl Material {
             thickness_texture: None,
             transmission_texture: None,
             alpha_blend: false,
+            specular_factor: 1.0,
+            specular_color: [1.0, 1.0, 1.0],
+            sheen_color: [0.0, 0.0, 0.0],
+            sheen_roughness: 0.0,
             scatter: 0.0,
             scatter_color: [0.0, 0.0, 0.0],
             scatter_anisotropy: 0.0,
@@ -1662,6 +1672,18 @@ fn material_of(
         thickness_texture,
         transmission_texture,
         alpha_blend: extension.map(|extension| extension.alpha_blend).unwrap_or(false),
+        specular_factor: extension
+            .map(|extension| extension.specular_factor.max(0.0))
+            .unwrap_or(1.0),
+        specular_color: extension
+            .map(|extension| extension.specular_color_factor)
+            .unwrap_or([1.0, 1.0, 1.0]),
+        sheen_color: extension
+            .map(|extension| extension.sheen_color_factor)
+            .unwrap_or([0.0, 0.0, 0.0]),
+        sheen_roughness: extension
+            .map(|extension| extension.sheen_roughness_factor.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
         scatter: extension
             .map(|extension| extension.scatter.max(0.0))
             .unwrap_or(0.0),

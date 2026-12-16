@@ -289,14 +289,41 @@ pub fn import(
             .get("alphaMode")
             .and_then(Value::as_str)
             .is_some_and(|mode| mode.eq_ignore_ascii_case("BLEND"));
+        let specular = extensions.and_then(|ext| ext.get("KHR_materials_specular"));
+        let specular_factor = specular
+            .and_then(|ext| ext.get("specularFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .max(0.0) as f32;
+        let specular_color_factor = read_fixed(
+            specular.and_then(|ext| ext.get("specularColorFactor")),
+            3,
+            1.0,
+        );
+        let sheen = extensions.and_then(|ext| ext.get("KHR_materials_sheen"));
+        let sheen_color_factor = read_fixed(
+            sheen.and_then(|ext| ext.get("sheenColorFactor")),
+            3,
+            0.0,
+        );
+        let sheen_roughness_factor = sheen
+            .and_then(|ext| ext.get("sheenRoughnessFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
         if scatter > 0.0 {
             scatter_materials += 1;
         }
+        let has_specular = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_specular").is_some());
+        let has_sheen = extensions.is_some_and(|ext| ext.get("KHR_materials_sheen").is_some());
         if transmission > 0.0
             || thickness > 0.0
             || thickness_texture.is_some()
             || scatter > 0.0
             || alpha_blend
+            || has_specular
+            || has_sheen
         {
             doc.material_extensions.push(crate::air::AirMaterialExtension {
                 material: material_index as u32,
@@ -312,6 +339,10 @@ pub fn import(
                 ior,
                 dispersion,
                 alpha_blend,
+                specular_factor,
+                specular_color_factor,
+                sheen_color_factor,
+                sheen_roughness_factor,
             });
         }
     }

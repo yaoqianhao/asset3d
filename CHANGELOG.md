@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：SpecularSilkPouf 缺少红色丝光
+
+- 根因：该材质靠 `KHR_materials_specular.specularColorFactor = [10, 0.6, 0]` 产生红色高光，并叠加 `KHR_materials_sheen`；旧视口两个扩展都没解析，只显示深蓝基色。
+- `AirMaterialExtension` 新增 `specular_factor` / `specular_color_factor` / `sheen_color_factor` / `sheen_roughness_factor`，AIR 完整保留。
+- 着色器支持介电 F0 的有色/HDR specularColorFactor（并叠加 sheen 掠射项），红色丝光高光恢复。
+- 源/AIR 镜头稳定后逐像素一致。
+
 ### 修复：GlassHurricaneCandleHolder 不显示 logo
 
 - 根因：该样本的 glTF logo 直接画在 `baseColorTexture` 中；透射 shader 在 `transmissionFactor=1` 时用 `mix(base, refracted, 1)` 把 baseColor 完全丢弃。

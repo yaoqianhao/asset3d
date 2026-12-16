@@ -47,6 +47,10 @@ struct Material {
     scatter_color: vec4<f32>,
     // 体积吸收颜色（attenuationColor）。
     attenuation_color: vec4<f32>,
+    // x = specularFactor，yzw = specularColorFactor（线性，允许 HDR > 1）。
+    specular: vec4<f32>,
+    // rgb = sheenColorFactor，w = sheenRoughnessFactor。
+    sheen: vec4<f32>,
     // 每个贴图槽位 2 个 vec4：offset（xy）与 scale/rotation（xy=scale, z=rotation）。
     // 顺序：base / normal / metallicRoughness / metallic / roughness / occlusion / emissive / thickness。
     uv: array<vec4<f32>, 16>,
@@ -249,8 +253,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ndh = max(dot(n, h), 0.0);
     let vdh = max(dot(v, h), 0.0);
 
-    // 电介质反射率固定 0.04，金属用基色当 F0。
-    let f0 = mix(vec3<f32>(0.04), albedo, metallic);
+    // 电介质反射率默认 0.04；KHR_materials_specular 允许改成有色/高动态
+    // 反射率（SpecularSilkPouf 用 [10, 0.6, 0] 得到红色丝光高光）。
+    let dielectric_f0 = min(vec3<f32>(0.04) * m.specular.yzw, vec3<f32>(1.0)) * m.specular.x;
+    let f0 = mix(dielectric_f0, albedo, metallic);
     let a = roughness * roughness;
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
@@ -273,8 +279,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let env_color = sky + env_sun;
     let env_fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
     let env_spec = env_color * env_fresnel * (1.0 - roughness * 0.75) * 0.65;
+    // KHR_materials_sheen：掠射角丝光，按 sheenRoughness 做简单像素近似。
+    let sheen_lobe = pow(1.0 - ndv, 3.0) * m.sheen.rgb * (1.0 - m.sheen.w * 0.7) * 0.5;
     // 环境项给到 0.35：纯方向光下背光面全是死黑，资产细节看不出来；被 AO 压暗。
-    let ambient = albedo * (1.0 - metallic) * 0.35 * occlusion + env_spec;
+    let ambient = albedo * (1.0 - metallic) * 0.35 * occlusion + env_spec + sheen_lobe;
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
     let rim = pow(1.0 - ndv, 3.0) * 0.10;
 

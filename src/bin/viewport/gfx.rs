@@ -115,6 +115,10 @@ struct MaterialUniform {
     scatter_color: [f32; 4],
     /// 体积吸收颜色（`attenuationColor`）。
     attenuation_color: [f32; 4],
+    /// `KHR_materials_specular`：x = specularFactor，yzw = specularColorFactor。
+    specular: [f32; 4],
+    /// `KHR_materials_sheen`：rgb = sheenColorFactor，w = sheenRoughnessFactor。
+    sheen: [f32; 4],
     /// 每个贴图槽位 2 个 vec4：`[offset.xy, 0, 0]` 与 `[scale.xy, rotation, 0]`。
     /// 8 个槽位 × 2 = 16 个 vec4；顺序与 `scene::UV_*` 常量一致。
     uv: [[f32; 4]; 16],
@@ -491,6 +495,8 @@ impl Gfx {
                     volume2: [0.0; 4],
                     scatter_color: [1.0, 1.0, 1.0, 0.0],
                     attenuation_color: [1.0, 1.0, 1.0, 0.0],
+                    specular: [1.0, 1.0, 1.0, 1.0],
+                    sheen: [0.0, 0.0, 0.0, 0.0],
                     uv: uv_uniform(&[UvTransform::default(); UV_SLOT_COUNT]),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -1718,6 +1724,18 @@ impl Gfx {
                             material.attenuation_color[1],
                             material.attenuation_color[2],
                             0.0,
+                        ],
+                        specular: [
+                            material.specular_factor,
+                            material.specular_color[0],
+                            material.specular_color[1],
+                            material.specular_color[2],
+                        ],
+                        sheen: [
+                            material.sheen_color[0],
+                            material.sheen_color[1],
+                            material.sheen_color[2],
+                            material.sheen_roughness,
                         ],
                         uv: uv_uniform(&material.uv),
                     };
