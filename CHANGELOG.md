@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：GlassHurricaneCandleHolder 不显示 logo
+
+- 根因：该样本的 glTF logo 直接画在 `baseColorTexture` 中；透射 shader 在 `transmissionFactor=1` 时用 `mix(base, refracted, 1)` 把 baseColor 完全丢弃。
+- 透射光改为 `refracted * baseColor * volumeAbsorption`，baseColor 按 glTF 语义对透射着色；logo 恢复为绿色。
+- 源文件与回读 AIR 镜头稳定后逐像素一致。
+
 ### 修复：Suzanne 眼睛颜色不对
 
 - 根因：Suzanne 的眼睛是金属材质（MR 贴图 B=1、G=0.2），且 AO 通道为 0；旧视口没有环境反射项，金属失去漫反射后只剩黑色。

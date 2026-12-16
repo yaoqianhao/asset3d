@@ -354,8 +354,9 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
         absorb = pow(clamp(m.attenuation_color.rgb, vec3<f32>(0.001), vec3<f32>(1.0)), vec3<f32>(path));
     }
 
-    // 透射区显示折射背景，遮罩 0 区保持基色；Fresnel 让玻璃球始终有轮廓。
-    var color = mix(base, refracted * absorb, transmission);
+    // 透射区显示折射背景，并用 baseColor 着色（GlassHurricaneCandleHolder 的
+    // logo 就在 baseColorTexture 里）；遮罩 0 区保持基色。
+    var color = mix(base, refracted * base * absorb, transmission);
     var emissive = m.emissive.rgb;
     if (m.flags2.z > 0.5) {
         emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 6u)).rgb;
