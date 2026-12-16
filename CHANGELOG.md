@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 改进：MosquitoInAmber 透明度与内部可见性
+
+- 根因：含透射材质的场景此前与普通模型共用深色背景；琥珀 75% 透射采样到的仍是深灰背景，蚊子在深色底下不可见，看起来像不透明。
+- 含 transmission 材质的场景改用明亮中性背景（仅 scene_color 的 clear，不影响非透射资产），折射/体积内容可读，MosquitoInAmber 的蚊子可见。
+- 源/AIR 镜头稳定后逐像素一致；完整测试通过。
+
 ### 修复：SpecularSilkPouf 缺少红色丝光
 
 - 根因：该材质靠 `KHR_materials_specular.specularColorFactor = [10, 0.6, 0]` 产生红色高光，并叠加 `KHR_materials_sheen`；旧视口两个扩展都没解析，只显示深蓝基色。

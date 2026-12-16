@@ -33,6 +33,15 @@ const CLEAR: wgpu::Color = wgpu::Color {
     a: 1.0,
 };
 
+/// 含透射材质的场景用明亮背景：折射/体积需要可见的背景才能判断透明度
+/// （MosquitoInAmber 的蚊子在深色背景下完全隐身）。
+const CLEAR_TRANSMISSION: wgpu::Color = wgpu::Color {
+    r: 0.55,
+    g: 0.57,
+    b: 0.62,
+    a: 1.0,
+};
+
 /// 深度格式：32 位比 24 位省心（不需要 pack 到 depth24plus-stencil8 的对齐要求）。
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
@@ -2323,6 +2332,15 @@ impl Gfx {
         if !self.configured {
             return Ok(());
         }
+        let clear_scene = if self
+            .scene
+            .as_ref()
+            .is_some_and(|scene| scene.parts.iter().any(|part| part.transmission))
+        {
+            CLEAR_TRANSMISSION
+        } else {
+            CLEAR
+        };
         let frame = match self.surface.get_current_texture() {
             Ok(frame) => frame,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -2363,7 +2381,7 @@ impl Gfx {
                     view: &self.scene_color_view,
                     resolve_target: None,
                     ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR),
+                        load: wgpu::LoadOp::Clear(clear_scene),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
