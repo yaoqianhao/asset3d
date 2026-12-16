@@ -83,6 +83,7 @@ const TIMELINE_FILL_COLOR: [f32; 3] = [1.0, 0.62, 0.24];
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
     view_proj: [[f32; 4]; 4],
+    /// xyz = 主光源方向，w = 强度（0 = 关闭；默认从位置 (4.5, 8, 3.8) 指向原点）。
     light: [f32; 4],
     /// 相机世界坐标（w 未用）。法线贴图与 PBR 高光都要视线方向，只能在这里传。
     camera_pos: [f32; 4],
@@ -2328,7 +2329,12 @@ impl Gfx {
 
     /// 画一帧。返回 `Err` 表示这一帧没画成——调用方只记日志，不重试，
     /// 下一次 `request_redraw` 会自然再试。
-    pub fn render(&mut self, camera: &Orbit) -> Result<(), String> {
+    pub fn render(
+        &mut self,
+        camera: &Orbit,
+        light_position: [f32; 3],
+        light_intensity: f32,
+    ) -> Result<(), String> {
         if !self.configured {
             return Ok(());
         }
@@ -2358,9 +2364,14 @@ impl Gfx {
             .create_view(&wgpu::TextureViewDescriptor::default());
 
         let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let fallback = Vec3::new(LIGHT[0], LIGHT[1], LIGHT[2]).normalize_or_zero();
+        let mut light_dir = Vec3::from_array(light_position).normalize_or_zero();
+        if light_dir.length_squared() < 0.5 {
+            light_dir = fallback;
+        }
         let uniforms = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
-            light: LIGHT,
+            light: [light_dir.x, light_dir.y, light_dir.z, light_intensity],
             camera_pos: {
                 let eye = camera.eye();
                 [eye.x, eye.y, eye.z, 1.0]

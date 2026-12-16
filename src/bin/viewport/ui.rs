@@ -58,10 +58,12 @@ pub enum ButtonId {
     ExportLoader,
     /// 离线 CPU 路径追踪渲染（PNG / EXR）。
     OfflineRender,
+    /// 可开关、可调位置的主光源设置。
+    Light,
 }
 
 impl ButtonId {
-    pub const ALL: [ButtonId; 13] = [
+    pub const ALL: [ButtonId; 14] = [
         ButtonId::Import,
         ButtonId::Play,
         ButtonId::Loop,
@@ -75,6 +77,7 @@ impl ButtonId {
         ButtonId::ExportAir,
         ButtonId::ExportLoader,
         ButtonId::OfflineRender,
+        ButtonId::Light,
     ];
 }
 
@@ -131,6 +134,19 @@ pub enum Hit {
     OfflineCancel,
     /// 渲染结果预览的关闭按钮。
     PreviewClose,
+    /// 光源设置：数值项 +/-、开关、恢复默认、关闭。
+    LightAdjust(LightAxis, i32),
+    LightToggle,
+    LightReset,
+    LightClose,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LightAxis {
+    X,
+    Y,
+    Z,
+    Intensity,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -223,6 +239,13 @@ pub struct OfflineView<'a> {
 }
 
 #[derive(Debug, Clone, Copy)]
+pub struct LightView {
+    pub enabled: bool,
+    pub position: [f32; 3],
+    pub intensity: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
 pub struct PreviewView<'a> {
     pub pixels: &'a [u8],
     pub width: u32,
@@ -258,6 +281,8 @@ pub struct LayoutInput<'a> {
     pub offline: Option<OfflineView<'a>>,
     /// 渲染结果预览；`None` 表示没打开。
     pub preview: Option<PreviewView<'a>>,
+    /// 光源设置模态框；`None` 表示没打开。
+    pub light: Option<LightView>,
     /// 视口左上角的一行提示（「正在编辑：xxx」）；空串不画。
     pub edit_hint: &'a str,
     pub hover: Option<Hit>,
@@ -309,6 +334,12 @@ pub struct Layout {
     pub preview: Option<Rect>,
     pub preview_image: Option<Rect>,
     pub preview_close: Option<Rect>,
+    /// 光源设置：面板、数值行、开关、恢复默认/关闭。
+    pub light: Option<Rect>,
+    pub light_rows: Vec<(LightAxis, Rect, Rect, Rect, String)>,
+    pub light_toggle: Option<Rect>,
+    pub light_reset: Option<Rect>,
+    pub light_close: Option<Rect>,
     pub tex_rows: Vec<TexRowLayout>,
     pub tex_visible_rows: usize,
     pub tex_footer: Option<String>,
@@ -390,6 +421,7 @@ fn label_of(id: ButtonId, input: &LayoutInput) -> &'static str {
         ButtonId::ExportAir => "导出 AIR",
         ButtonId::ExportLoader => "导出 .rs",
         ButtonId::OfflineRender => "离线渲染",
+        ButtonId::Light => "光源",
     }
 }
 
@@ -407,7 +439,7 @@ impl Layout {
         let mut font_px = 14.0 * scale;
         let mut pad = 20.0 * scale;
         let mut gap = 6.0 * scale;
-        for _ in 0..8 {
+        for _ in 0..16 {
             font_px = 14.0 * scale * k;
             pad = 20.0 * scale * k;
             gap = 6.0 * scale * k;
@@ -809,6 +841,11 @@ impl Layout {
         let mut preview = None;
         let mut preview_image = None;
         let mut preview_close = None;
+        let mut light = None;
+        let mut light_rows = Vec::new();
+        let mut light_toggle = None;
+        let mut light_reset = None;
+        let mut light_close = None;
 
         if let Some(view) = input.offline {
             let w = (560.0 * scale).min(width - 40.0 * scale);
@@ -885,6 +922,36 @@ impl Layout {
             let _ = view;
         }
 
+        if let Some(view) = input.light {
+            let w = (460.0 * scale).min(width - 40.0 * scale);
+            let h = (338.0 * scale).min(height - 40.0 * scale);
+            let x = (width - w) * 0.5;
+            let y = (height - h) * 0.5;
+            let panel = Rect::new(x, y, w, h);
+            light = Some(panel);
+            let row_h = 30.0 * scale;
+            let mut cy = y + 44.0 * scale;
+            for (axis, value) in [
+                (LightAxis::X, format!("{:.2}", view.position[0])),
+                (LightAxis::Y, format!("{:.2}", view.position[1])),
+                (LightAxis::Z, format!("{:.2}", view.position[2])),
+                (LightAxis::Intensity, format!("{:.2}", view.intensity)),
+            ] {
+                light_rows.push((
+                    axis,
+                    Rect::new(x + 18.0 * scale, cy, 160.0 * scale, row_h),
+                    Rect::new(x + w - 150.0 * scale, cy, 30.0 * scale, row_h),
+                    Rect::new(x + w - 52.0 * scale, cy, 30.0 * scale, row_h),
+                    value,
+                ));
+                cy += row_h + 6.0 * scale;
+            }
+            light_toggle = Some(Rect::new(x + 18.0 * scale, cy, w - 36.0 * scale, row_h));
+            cy += row_h + 14.0 * scale;
+            light_reset = Some(Rect::new(x + 18.0 * scale, cy, 120.0 * scale, row_h));
+            light_close = Some(Rect::new(x + w - 110.0 * scale, cy, 92.0 * scale, row_h));
+        }
+
         Layout {
             width,
             height,
@@ -922,6 +989,11 @@ impl Layout {
             preview,
             preview_image,
             preview_close,
+            light,
+            light_rows,
+            light_toggle,
+            light_reset,
+            light_close,
             tex_rows,
             tex_visible_rows,
             tex_footer,
@@ -984,6 +1056,29 @@ impl Layout {
             }
             if self.offline_cancel.is_some_and(|rect| rect.contains(x, y)) {
                 return Some(Hit::OfflineCancel);
+            }
+            return None;
+        }
+        if let Some(panel) = self.light {
+            if !panel.contains(x, y) {
+                return None;
+            }
+            for (axis, _, minus, plus, _) in &self.light_rows {
+                if minus.contains(x, y) {
+                    return Some(Hit::LightAdjust(*axis, -1));
+                }
+                if plus.contains(x, y) {
+                    return Some(Hit::LightAdjust(*axis, 1));
+                }
+            }
+            if self.light_toggle.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::LightToggle);
+            }
+            if self.light_reset.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::LightReset);
+            }
+            if self.light_close.is_some_and(|rect| rect.contains(x, y)) {
+                return Some(Hit::LightClose);
             }
             return None;
         }
@@ -1972,6 +2067,73 @@ pub fn render(input: &LayoutInput, layout: &Layout) -> Option<(u32, u32, Vec<u8>
         masks.push(panel);
     }
 
+    // ---- 光源设置（模态）----
+    if let (Some(panel), Some(view)) = (layout.light, input.light) {
+        canvas.fill(panel, PANEL_BG);
+        canvas.fill(
+            Rect::new(panel.x, panel.y, panel.w, 34.0 * scale),
+            TOOLBAR_BG,
+        );
+        canvas.text(
+            font,
+            Rect::new(panel.x + 16.0 * scale, panel.y, panel.w - 32.0 * scale, 34.0 * scale),
+            "光源设置（方向光）",
+            TEXT,
+            false,
+        );
+        for (axis, label, minus, plus, value) in &layout.light_rows {
+            let name = match axis {
+                LightAxis::X => "光源 X",
+                LightAxis::Y => "光源 Y",
+                LightAxis::Z => "光源 Z",
+                LightAxis::Intensity => "强度",
+            };
+            canvas.text(small, *label, name, TEXT_DIM, false);
+            for (rect, sign) in [(minus, "-"), (plus, "+")] {
+                let hovered = layout.hover
+                    == Some(Hit::LightAdjust(
+                        *axis,
+                        if sign == "-" { -1 } else { 1 },
+                    ));
+                canvas.fill(*rect, if hovered { BTN_HOVER } else { BTN_BG });
+                canvas.text(small, *rect, sign, TEXT, true);
+                masks.push(*rect);
+            }
+            let value_rect = Rect::new(
+                minus.x + minus.w + 6.0 * scale,
+                minus.y,
+                (plus.x - minus.x - minus.w - 12.0 * scale).max(20.0 * scale),
+                minus.h,
+            );
+            canvas.text(small, value_rect, value, TEXT, false);
+        }
+        if let Some(rect) = layout.light_toggle {
+            canvas.fill(
+                rect,
+                if view.enabled { BTN_ACCENT } else { BTN_BG },
+            );
+            canvas.text(
+                small,
+                rect,
+                if view.enabled { "光源：开" } else { "光源：关" },
+                TEXT,
+                true,
+            );
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.light_reset {
+            canvas.fill(rect, BTN_BG);
+            canvas.text(small, rect, "恢复默认", TEXT, true);
+            masks.push(rect);
+        }
+        if let Some(rect) = layout.light_close {
+            canvas.fill(rect, BTN_BG);
+            canvas.text(small, rect, "关闭", TEXT, true);
+            masks.push(rect);
+        }
+        masks.push(panel);
+    }
+
     let width = canvas.width;
     let height = canvas.height;
     Some((width, height, canvas.finish(&masks)))
@@ -2065,10 +2227,37 @@ mod tests {
             merge_menu: None,
             offline: None,
             preview: None,
+            light: None,
             edit_hint: "",
             hover: None,
             pressed: None,
         }
+    }
+
+    #[test]
+    fn light_modal_hits_controls() {
+        let names = labels(0);
+        let mut state = sample(&names, false);
+        state.light = Some(LightView {
+            enabled: true,
+            position: [4.5, 8.0, 3.8],
+            intensity: 2.4,
+        });
+        let layout = Layout::compute(&state);
+        assert_eq!(layout.light_rows.len(), 4);
+        let (axis, _, minus, plus, _) = &layout.light_rows[0];
+        assert_eq!(*axis, LightAxis::X);
+        assert_eq!(
+            layout.hit(minus.x + 2.0, minus.y + 2.0),
+            Some(Hit::LightAdjust(LightAxis::X, -1))
+        );
+        assert_eq!(
+            layout.hit(plus.x + 2.0, plus.y + 2.0),
+            Some(Hit::LightAdjust(LightAxis::X, 1))
+        );
+        assert!(layout.light_toggle.is_some());
+        assert!(layout.light_reset.is_some());
+        assert!(layout.light_close.is_some());
     }
 
     #[test]

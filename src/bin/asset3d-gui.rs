@@ -549,6 +549,8 @@ fn main() {
         offline_busy: false,
         offline_settings: None,
         offline_preview: None,
+        light: LightSettings::default(),
+        light_modal: false,
         layout: None,
         hover: None,
         pressed: None,
@@ -686,6 +688,23 @@ impl Default for OfflineSettings {
     }
 }
 
+#[derive(Clone)]
+struct LightSettings {
+    enabled: bool,
+    position: [f32; 3],
+    intensity: f32,
+}
+
+impl Default for LightSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            position: [4.5, 8.0, 3.8],
+            intensity: 2.4,
+        }
+    }
+}
+
 struct PreviewState {
     pixels: Vec<u8>,
     width: u32,
@@ -802,6 +821,10 @@ struct ViewportApp {
     offline_settings: Option<OfflineSettings>,
     /// 渲染完成后的图像预览。
     offline_preview: Option<PreviewState>,
+    /// 主光源（默认方向光）；可开关、调位置/强度。
+    light: LightSettings,
+    /// 光源设置模态框是否打开。
+    light_modal: bool,
     /// 上一屏的布局。鼠标事件用它做命中测试，和绘制读的是同一份矩形表。
     layout: Option<ui::Layout>,
     hover: Option<ui::Hit>,
@@ -1425,6 +1448,7 @@ impl ViewportApp {
             ui::ButtonId::MergeActions => self.open_merge_menu(),
             ui::ButtonId::Hair => self.bake_hair_current(),
             ui::ButtonId::OfflineRender => self.open_offline_settings(),
+            ui::ButtonId::Light => self.open_light_settings(),
         }
     }
 
@@ -1531,6 +1555,34 @@ impl ViewportApp {
                 }
             }
         }
+    }
+
+    fn open_light_settings(&mut self) {
+        self.light_modal = true;
+        self.offline_settings = None;
+        self.offline_preview = None;
+        self.ui_dirty = true;
+        self.redraw();
+    }
+
+    fn adjust_light(&mut self, axis: ui::LightAxis, delta: i32) {
+        match axis {
+            ui::LightAxis::X => {
+                self.light.position[0] = (self.light.position[0] + delta as f32 * 0.25).clamp(-20.0, 20.0)
+            }
+            ui::LightAxis::Y => {
+                self.light.position[1] = (self.light.position[1] + delta as f32 * 0.25).clamp(-20.0, 20.0)
+            }
+            ui::LightAxis::Z => {
+                self.light.position[2] = (self.light.position[2] + delta as f32 * 0.25).clamp(-20.0, 20.0)
+            }
+            ui::LightAxis::Intensity => {
+                self.light.intensity =
+                    (self.light.intensity + delta as f32 * 0.1).clamp(0.0, 8.0)
+            }
+        }
+        self.ui_dirty = true;
+        self.redraw();
     }
 
     fn open_offline_settings(&mut self) {
@@ -3606,6 +3658,15 @@ impl ViewportApp {
             height: preview.height,
             title: &preview.title,
         });
+        let light_view = if self.light_modal {
+            Some(ui::LightView {
+                enabled: self.light.enabled,
+                position: self.light.position,
+                intensity: self.light.intensity,
+            })
+        } else {
+            None
+        };
         let input = ui::LayoutInput {
             width,
             height,
@@ -3643,6 +3704,7 @@ impl ViewportApp {
             merge_menu: merge_menu_view,
             offline: offline_view,
             preview: preview_view,
+            light: light_view,
             edit_hint: &edit_hint,
             hover: self.hover,
             pressed: self.pressed,
@@ -3671,7 +3733,7 @@ impl ViewportApp {
         let (x, y) = (cursor.x as f32, cursor.y as f32);
 
         // 离线设置/预览是模态框：只处理框内控件，点框外不转相机。
-        if self.offline_settings.is_some() || self.offline_preview.is_some() {
+        if self.offline_settings.is_some() || self.offline_preview.is_some() || self.light_modal {
             self.ui_capture = true;
             self.pressed = self.hit_at(x, y);
             self.ui_dirty = true;
@@ -3825,6 +3887,22 @@ impl ViewportApp {
             }
             ui::Hit::PreviewClose => {
                 self.offline_preview = None;
+                self.ui_dirty = true;
+                self.redraw();
+            }
+            ui::Hit::LightAdjust(axis, delta) => self.adjust_light(axis, delta),
+            ui::Hit::LightToggle => {
+                self.light.enabled = !self.light.enabled;
+                self.ui_dirty = true;
+                self.redraw();
+            }
+            ui::Hit::LightReset => {
+                self.light = LightSettings::default();
+                self.ui_dirty = true;
+                self.redraw();
+            }
+            ui::Hit::LightClose => {
+                self.light_modal = false;
                 self.ui_dirty = true;
                 self.redraw();
             }
@@ -4509,8 +4587,14 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                         gfx.set_skeleton_visible(false);
                     }
                 }
+                let light_position = self.light.position;
+                let light_intensity = if self.light.enabled {
+                    self.light.intensity
+                } else {
+                    0.0
+                };
                 if let Some(gfx) = &mut self.gfx {
-                    if let Err(err) = gfx.render(&self.camera) {
+                    if let Err(err) = gfx.render(&self.camera, light_position, light_intensity) {
                         // 单帧失败不退出：拔显示器、改缩放都会让 surface 抖一下，
                         // 下一次 request_redraw 自然再试。真不可恢复的（显存不足）
                         // 已经由 `Err` 的文案说清了。
@@ -4671,6 +4755,10 @@ impl ApplicationHandler<UserEvent> for ViewportApp {
                         self.ui_dirty = true;
                         self.redraw();
                     } else if self.offline_settings.take().is_some() {
+                        self.ui_dirty = true;
+                        self.redraw();
+                    } else if self.light_modal {
+                        self.light_modal = false;
                         self.ui_dirty = true;
                         self.redraw();
                     } else if self.tex_pick.take().is_some() {

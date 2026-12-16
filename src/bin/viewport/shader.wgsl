@@ -22,7 +22,8 @@ const PI: f32 = 3.14159265;
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
-    // xyz = 方向光（世界空间，指向光源），w 未用。用 vec4 是为了 16 字节对齐。
+    // xyz = 主光源方向（世界空间，指向光源），w = 强度；0 表示关闭主光源。
+    // 用 vec4 是为了 16 字节对齐。
     light: vec4<f32>,
     // 相机世界坐标（w 未用）：法线贴图与高光都需要视线方向。
     camera_pos: vec4<f32>,
@@ -266,8 +267,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4)) * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
     let spec = d * f * g / max(4.0 * ndl * ndv, 1e-4);
 
-    // 方向光强度 2.4：与上一版的观感接近（那版是 0.65 * NdotL 的固定照明）。
-    let light_color = vec3<f32>(1.0) * 2.4;
+    // u.light.w = 光源强度；关闭主光源时传 0，只保留环境/自发光。
+    let light_color = vec3<f32>(1.0) * u.light.w;
     let diffuse = albedo * (1.0 - metallic) * (1.0 / PI);
     let direct = (diffuse + spec) * light_color * ndl;
     // 程序化环境反射：金属没有漫反射，只靠方向光时背光面会变成死黑
@@ -397,7 +398,7 @@ fn fs_alpha(in: VsOut) -> @location(0) vec4<f32> {
     if (m.flags2.z > 0.5) {
         emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 2u)).rgb;
     }
-    let direct = diffuse * vec3<f32>(1.0) * 2.4 * ndl;
+    let direct = diffuse * vec3<f32>(1.0) * u.light.w * ndl;
     let ambient = albedo * (1.0 - metallic) * 0.35;
     let rim = pow(1.0 - ndv, 3.0) * 0.08;
     var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
@@ -496,11 +497,12 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let ndl_raw = dot(n, l);
     let ndl = max(ndl_raw, 0.0);
     let ndv = max(dot(n, v), 1e-4);
+    let light_gain = u.light.w / 2.4;
     let wrap = clamp((ndl_raw + 0.15) / 1.15, 0.0, 1.0);
     let back = pow(clamp(dot(-n, l), 0.0, 1.0), 1.5);
     let anisotropy = clamp(m.volume2.y, -0.99, 0.99);
     let back_weight = 0.5 + 0.5 * anisotropy;
-    let scattered = diffuse.rgb * (0.22 + 1.65 * wrap + 0.45 * back * back_weight);
+    let scattered = diffuse.rgb * (0.22 + 1.65 * wrap + 0.45 * back * back_weight) * light_gain;
 
     // 相干透射：背景/环境透过散射体，带 IOR 偏移和吸收。
     let ior = clamp(m.volume.z, 1.0, 2.5);
@@ -522,7 +524,7 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
     let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4))
         * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
-    let spec = min(d * f * g / max(4.0 * ndl * ndv, 1e-4), 8.0) * 1.6;
+    let spec = min(d * f * g / max(4.0 * ndl * ndv, 1e-4), 8.0) * 1.6 * light_gain;
     let rim = pow(1.0 - ndv, 3.0) * 0.18;
 
     let mask = clamp(diffuse.a, 0.0, 1.0);
