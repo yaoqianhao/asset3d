@@ -8,6 +8,7 @@
 //! 两边共用同一份编码与自检代码，写出的字节因此逐比特一致——这也是「不要在 GUI 里
 //! 复制一份格式实现」的落点：格式只在这里定义一次，任何一侧要改格式都必须改这里。
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::air::AirDoc;
@@ -104,14 +105,30 @@ pub fn normalize_action_names(doc: &mut AirDoc, label: &str) -> usize {
     }
     let mut taken: Vec<String> = Vec::with_capacity(count);
     let mut renamed = 0;
+    let mut rename_map: HashMap<String, String> = HashMap::new();
     for clip in &mut doc.animations {
+        let old_name = clip.name.clone();
         let base = util::action_display_name(&clip.name, label, count);
         let (name, collision) = util::unique_action_name(&base, &taken);
         if collision || name != clip.name {
             renamed += 1;
             clip.name = name.clone();
         }
-        taken.push(name);
+        taken.push(name.clone());
+        rename_map.entry(old_name).or_insert(name);
+    }
+    // pointer / morph 在 AIR 里是独立的动画数组，但它们在 glTF 里与 TRS
+    // 共用同一个 clip 名。改名必须同步，否则视口会把「移动」和「变色」拆成
+    // 两条动作（AnimatedColorsCube 就是 pointer 没改名的典型）。
+    for clip in &mut doc.pointer_animations {
+        if let Some(name) = rename_map.get(&clip.name) {
+            clip.name = name.clone();
+        }
+    }
+    for clip in &mut doc.morph_animations {
+        if let Some(name) = rename_map.get(&clip.name) {
+            clip.name = name.clone();
+        }
     }
     renamed
 }
@@ -646,6 +663,28 @@ mod tests {
         let renamed = normalize_action_names(&mut doc, "C:/actions/TwinSword_Idle.FBX");
         assert_eq!(renamed, 1);
         assert_eq!(doc.animations[0].name, "TwinSword_Idle");
+    }
+
+    #[test]
+    fn action_rename_syncs_pointer_and_morph_clips() {
+        let mut doc = sample();
+        doc.animations = vec![animation("Cube Animation")];
+        doc.pointer_animations
+            .push(crate::air::AirPointerAnimation {
+                name: "Cube Animation".to_string(),
+                duration: 2.5,
+                tracks: Vec::new(),
+            });
+        doc.morph_animations
+            .push(crate::air::AirMorphAnimation {
+                name: "Cube Animation".to_string(),
+                duration: 2.5,
+                tracks: Vec::new(),
+            });
+        normalize_action_names(&mut doc, "AnimatedColorsCube.gltf");
+        assert_eq!(doc.animations[0].name, "AnimatedColorsCube");
+        assert_eq!(doc.pointer_animations[0].name, "AnimatedColorsCube");
+        assert_eq!(doc.morph_animations[0].name, "AnimatedColorsCube");
     }
 
     #[test]

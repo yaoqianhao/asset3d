@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：AnimatedColorsCube 运动变色未生效
+
+- 根因：单动作文件导出时 `normalize_action_names` 把 `animations` 的 clip 名改成文件名，却没有同步改 `pointer_animations` / `morph_animations`。视口按名字合并动画时把 TRS（移动）和 pointer（变色）拆成两条，默认只播了移动。
+- `normalize_action_names` 现在把改名映射同步应用到 pointer / morph 动画，三者重新合并为同一个 clip。
+- `AnimatedColorsCube` 的移动与 baseColorFactor 变色同时生效；源/AIR 动画中途画面逐像素一致。
+
 ### 新增：可配置主光源
 
 - GUI 工具条新增 **光源** 按钮，模态框可开关主光源、调整 X/Y/Z 位置与强度，并可一键恢复默认。
