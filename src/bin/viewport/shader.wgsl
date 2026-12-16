@@ -202,7 +202,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         // 重正交化：只让贴图扰动 xy，z 由「单位长度」反推，避免贴图本身不归一时法线爆掉。
         let nz = sqrt(max(1.0 - dot(scaled, scaled), 0.0));
         let basis = tangent_basis(in.world, n, uv_normal);
-        let perturbed = basis.t * scaled.x + basis.b * scaled.y + n * nz;
+        // glTF 法线贴图 +Y 向上，而纹理 V 向下：B 沿 +V，所以 Y 要取反。
+        let perturbed = basis.t * scaled.x - basis.b * scaled.y + n * nz;
         if (dot(perturbed, perturbed) > 1e-12) {
             n = normalize(perturbed);
         }
@@ -488,7 +489,8 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
         let scaled = vec2<f32>(sampled.x, sampled.y) * m.params.z;
         let nz = sqrt(max(1.0 - dot(scaled, scaled), 0.0));
         let basis = tangent_basis(in.world, n, transform_uv(in.uv, 1u));
-        let perturbed = basis.t * scaled.x + basis.b * scaled.y + n * nz;
+        // glTF 法线贴图 +Y 向上，而纹理 V 向下：B 沿 +V，所以 Y 要取反。
+        let perturbed = basis.t * scaled.x - basis.b * scaled.y + n * nz;
         if (dot(perturbed, perturbed) > 1e-12) {
             n = normalize(perturbed);
         }

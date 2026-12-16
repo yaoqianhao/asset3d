@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：ABeautifulGame 城堡砖块法线反向
+
+- glTF 法线贴图 +Y 向上，而纹理 V 向下；`tangent_basis` 的 B 沿 +V，旧 shader 用 `+B * y`，把砖块凸起画成了凹缝，砖块结构发平。
+- 法线扰动改为 `T*x - B*y + N*z`（主着色与散射合成两处），`ABeautifulGame` 的 Castle 砖块恢复为凸起方块。
+- 源文件与回读 AIR 镜头/动画一致；完整测试通过。
+
 ### 修复：AnimatedColorsCube 运动变色未生效
 
 - 根因：单动作文件导出时 `normalize_action_names` 把 `animations` 的 clip 名改成文件名，却没有同步改 `pointer_animations` / `morph_animations`。视口按名字合并动画时把 TRS（移动）和 pointer（变色）拆成两条，默认只播了移动。
