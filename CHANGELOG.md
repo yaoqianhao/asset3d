@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：Sponza 室内下方旗帜发灰
+
+- 根因：Sponza 的旗帜材质声明了 `metallicRoughnessTexture`，但没有 `occlusionTexture`；shader 仍把 MR 贴图的 R 通道当 AO。旗帜 ORM 的 R≈0，环境光被乘成 0，背光侧只剩方向光，便呈灰色。
+- 只有材质声明了 `occlusionTexture` 时才从打包 ORM 取 R；没有 occlusion 时 AO 保持 1，重复采样独立 occlusion 贴图的逻辑不变。
+- Sponza 室内背光侧的彩旗恢复红/蓝/绿；完整测试通过。
+
 ### 修复：TransmissionOrderTest 的 alpha 顺序
 
 - `alphaMode: MASK` 之前未解析，符号整张平面被画成不透明；现在解析 `alphaMode` / `alphaCutoff`，主着色按基色 alpha discard。

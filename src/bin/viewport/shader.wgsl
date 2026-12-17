@@ -230,11 +230,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var roughness = clamp(m.params.y, 0.04, 1.0);
     var ao = 1.0;
     if (m.flags.z > 0.5) {
-        // glTF 打包 ORM：G = 粗糙度，B = 金属度，R = 遮蔽。
+        // glTF 打包 ORM：G = 粗糙度，B = 金属度；R 只有在材质声明了
+        // occlusionTexture 时才作为遮蔽（Sponza 的旗帜没有 occlusionTexture，
+        // 若强行用 R 会把整面旗的环境光压成 0，背光时发灰）。
         let orm = textureSample(mr_tex, samp, uv_mr);
         roughness = roughness * orm.g;
         metallic = metallic * orm.b;
-        ao = orm.r;
+        if (m.flags2.y > 0.5) {
+            ao = orm.r;
+        }
     }
     if (m.flags.w > 0.5) {
         metallic = metallic * textureSample(metallic_tex, samp, uv_metallic).r;
