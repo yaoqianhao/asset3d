@@ -52,6 +52,8 @@ struct Material {
     specular: vec4<f32>,
     // rgb = sheenColorFactor，w = sheenRoughnessFactor。
     sheen: vec4<f32>,
+    // x = alphaMode MASK，y = alphaCutoff。
+    alpha: vec4<f32>,
     // 每个贴图槽位 2 个 vec4：offset（xy）与 scale/rotation（xy=scale, z=rotation）。
     // 顺序：base / normal / metallicRoughness / metallic / roughness / occlusion / emissive / thickness。
     uv: array<vec4<f32>, 16>,
@@ -211,10 +213,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // ---- 基色与 PBR 系数 ----
     var albedo = m.base_color.rgb;
+    var base_sample = vec4<f32>(1.0, 1.0, 1.0, 1.0);
     if (m.flags.x > 0.5) {
         // 贴图是 sRGB 格式，采样时硬件已转成线性；baseColorFactor 在 glTF 里本就是
         // 线性值，两者直接相乘即物理上说的 albedo。
-        albedo = albedo * textureSample(base_tex, samp, uv_base).rgb;
+        base_sample = textureSample(base_tex, samp, uv_base);
+        albedo = albedo * base_sample.rgb;
+    }
+    if (m.alpha.x > 0.5) {
+        let alpha = clamp(m.base_color.a * base_sample.a, 0.0, 1.0);
+        if (alpha < m.alpha.y) {
+            discard;
+        }
     }
     var metallic = m.params.x;
     var roughness = clamp(m.params.y, 0.04, 1.0);

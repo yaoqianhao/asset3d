@@ -17,6 +17,12 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：TransmissionOrderTest 的 alpha 顺序
+
+- `alphaMode: MASK` 之前未解析，符号整张平面被画成不透明；现在解析 `alphaMode` / `alphaCutoff`，主着色按基色 alpha discard。
+- `alphaMode: BLEND` 之前只在最终画面叠加，透射宝石采样 `scene_color` 时看不到符号；现在先合进 `scene_color` 再画透射，最后仍在表面叠加一次以保留前方符号。
+- 宝石后/中/前的 alpha 符号顺序与 Sample Viewer 的实时近似一致；MASK/OPAQUE 行符号正常显示。
+
 ### 修复：ABeautifulGame 城堡砖块法线反向
 
 - glTF 法线贴图 +Y 向上，而纹理 V 向下；`tangent_basis` 的 B 沿 +V，旧 shader 用 `+B * y`，把砖块凸起画成了凹缝，砖块结构发平。

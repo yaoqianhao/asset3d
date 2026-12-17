@@ -285,10 +285,14 @@ pub fn import(
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             .max(0.0) as f32;
-        let alpha_blend = material
-            .get("alphaMode")
-            .and_then(Value::as_str)
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("BLEND"));
+        let alpha_mode = material.get("alphaMode").and_then(Value::as_str).unwrap_or("OPAQUE");
+        let alpha_blend = alpha_mode.eq_ignore_ascii_case("BLEND");
+        let alpha_mask = alpha_mode.eq_ignore_ascii_case("MASK");
+        let alpha_cutoff = material
+            .get("alphaCutoff")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.5)
+            .clamp(0.0, 1.0) as f32;
         let specular = extensions.and_then(|ext| ext.get("KHR_materials_specular"));
         let specular_factor = specular
             .and_then(|ext| ext.get("specularFactor"))
@@ -322,6 +326,7 @@ pub fn import(
             || thickness_texture.is_some()
             || scatter > 0.0
             || alpha_blend
+            || alpha_mask
             || has_specular
             || has_sheen
         {
@@ -339,6 +344,8 @@ pub fn import(
                 ior,
                 dispersion,
                 alpha_blend,
+                alpha_mask,
+                alpha_cutoff,
                 specular_factor,
                 specular_color_factor,
                 sheen_color_factor,

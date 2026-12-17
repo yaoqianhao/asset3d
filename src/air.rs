@@ -428,6 +428,12 @@ pub struct AirMaterialExtension {
     /// glTF `alphaMode: BLEND`：走透明混合 pass，基色贴图的 alpha 生效。
     #[serde(default, skip_serializing_if = "is_false")]
     pub alpha_blend: bool,
+    /// glTF `alphaMode: MASK`：基色 alpha 低于 cutoff 时 discard。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub alpha_mask: bool,
+    /// `alphaCutoff`（默认 0.5）。
+    #[serde(default = "default_alpha_cutoff", skip_serializing_if = "is_half_f32")]
+    pub alpha_cutoff: f32,
     /// `KHR_materials_specular.specularFactor`（默认 1）。
     #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
     pub specular_factor: f32,
@@ -452,6 +458,14 @@ fn is_one_f32(value: &f32) -> bool {
 
 fn is_false(value: &bool) -> bool {
     !*value
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
+}
+
+fn is_half_f32(value: &f32) -> bool {
+    (*value - 0.5).abs() <= 1e-6
 }
 
 fn default_attenuation_color() -> [f32; 3] {

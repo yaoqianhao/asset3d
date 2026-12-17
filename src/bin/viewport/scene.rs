@@ -97,6 +97,9 @@ pub struct Material {
     pub transmission_texture: Option<Arc<TexImage>>,
     /// glTF `alphaMode: BLEND`，由透明混合 pass 绘制。
     pub alpha_blend: bool,
+    /// glTF `alphaMode: MASK`，基色 alpha 低于 cutoff 时丢弃。
+    pub alpha_mask: bool,
+    pub alpha_cutoff: f32,
     /// `KHR_materials_specular`：介电 F0 的颜色/强度因子。
     pub specular_factor: f32,
     pub specular_color: [f32; 3],
@@ -230,6 +233,8 @@ impl Material {
             thickness_texture: None,
             transmission_texture: None,
             alpha_blend: false,
+            alpha_mask: false,
+            alpha_cutoff: 0.5,
             specular_factor: 1.0,
             specular_color: [1.0, 1.0, 1.0],
             sheen_color: [0.0, 0.0, 0.0],
@@ -1672,6 +1677,10 @@ fn material_of(
         thickness_texture,
         transmission_texture,
         alpha_blend: extension.map(|extension| extension.alpha_blend).unwrap_or(false),
+        alpha_mask: extension.map(|extension| extension.alpha_mask).unwrap_or(false),
+        alpha_cutoff: extension
+            .map(|extension| extension.alpha_cutoff.clamp(0.0, 1.0))
+            .unwrap_or(0.5),
         specular_factor: extension
             .map(|extension| extension.specular_factor.max(0.0))
             .unwrap_or(1.0),

@@ -129,6 +129,8 @@ struct MaterialUniform {
     specular: [f32; 4],
     /// `KHR_materials_sheen`：rgb = sheenColorFactor，w = sheenRoughnessFactor。
     sheen: [f32; 4],
+    /// x = alphaMask 开关，y = alphaCutoff。
+    alpha: [f32; 4],
     /// 每个贴图槽位 2 个 vec4：`[offset.xy, 0, 0]` 与 `[scale.xy, rotation, 0]`。
     /// 8 个槽位 × 2 = 16 个 vec4；顺序与 `scene::UV_*` 常量一致。
     uv: [[f32; 4]; 16],
@@ -507,6 +509,7 @@ impl Gfx {
                     attenuation_color: [1.0, 1.0, 1.0, 0.0],
                     specular: [1.0, 1.0, 1.0, 1.0],
                     sheen: [0.0, 0.0, 0.0, 0.0],
+                    alpha: [0.0, 0.5, 0.0, 0.0],
                     uv: uv_uniform(&[UvTransform::default(); UV_SLOT_COUNT]),
                 }),
                 usage: wgpu::BufferUsages::UNIFORM,
@@ -952,6 +955,11 @@ impl Gfx {
             bind_group_layouts: &[&bind_group_layout, &material_layout, &bone_layout, &ui_layout],
             push_constant_ranges: &[],
         });
+        let alpha_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("asset3d-viewport-alpha-pipeline-layout"),
+            bind_group_layouts: &[&bind_group_layout, &material_layout, &bone_layout],
+            push_constant_ranges: &[],
+        });
         let transmission_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("asset3d-viewport-transmission-pipeline"),
             layout: Some(&transmission_layout),
@@ -1026,7 +1034,7 @@ impl Gfx {
 
         let alpha_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("asset3d-viewport-alpha-pipeline"),
-            layout: Some(&transmission_layout),
+            layout: Some(&alpha_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: "vs_main",
@@ -1747,6 +1755,12 @@ impl Gfx {
                             material.sheen_color[2],
                             material.sheen_roughness,
                         ],
+                        alpha: [
+                            if material.alpha_mask { 1.0 } else { 0.0 },
+                            material.alpha_cutoff,
+                            0.0,
+                            0.0,
+                        ],
                         uv: uv_uniform(&material.uv),
                     };
                     let uniform = self
@@ -2452,6 +2466,33 @@ impl Gfx {
                         );
                     }
                 }
+                // alphaMode: BLEND 先合进 scene_color，透射采样才能看到符号；
+                // 最终 pass 还会再画一次，处理符号位于宝石前方的情况。
+                if scene.parts.iter().any(|part| part.alpha_blend) {
+                    pass.set_pipeline(&self.alpha_pipeline);
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_bind_group(2, &scene.bones, &[]);
+                    pass.set_vertex_buffer(0, scene.vertices.slice(..));
+                    pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    for part in &scene.parts {
+                        if !part.alpha_blend
+                            || self.hidden_meshes.contains(&part.mesh)
+                            || !scene
+                                .node_visible
+                                .get(part.node as usize)
+                                .copied()
+                                .unwrap_or(true)
+                        {
+                            continue;
+                        }
+                        pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                        pass.draw_indexed(
+                            part.index_start..part.index_start + part.index_count,
+                            0,
+                            0..1,
+                        );
+                    }
+                }
             }
             // 时间轴与骨骼线框不在这一遍画：它们属于“屏幕叠加”，要压在不透明
             // 场景之上而不是被折射进 scene_color。
@@ -2716,7 +2757,6 @@ impl Gfx {
                     pass.set_pipeline(&self.alpha_pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.set_bind_group(2, &scene.bones, &[]);
-                    pass.set_bind_group(3, &self.scene_color_bind, &[]);
                     pass.set_vertex_buffer(0, scene.vertices.slice(..));
                     pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
                     for part in &scene.parts {
