@@ -210,6 +210,37 @@ pub struct ScenePart {
 }
 
 impl Material {
+    /// 纯色小贴图 + 空材质名 + 没有任何 PBR 贴图槽：这是导出器留下的占位面
+    /// （Sponza 的 `white.png` / gi_flag 横幅），不是可辨识的资产内容。
+    fn is_placeholder(&self) -> bool {
+        let Some(texture) = &self.texture else {
+            return false;
+        };
+        let generic_name = self.name.is_empty() || self.name == format!("material{}", self.key);
+        if !generic_name || texture.width > 4 || texture.height > 4 {
+            return false;
+        }
+        let Some(first) = texture.rgba.get(0..4) else {
+            return false;
+        };
+        let solid = texture.rgba.chunks_exact(4).all(|pixel| {
+            pixel[0] == first[0]
+                && pixel[1] == first[1]
+                && pixel[2] == first[2]
+                && pixel[3] == first[3]
+        });
+        solid
+            && self.normal.is_none()
+            && self.metallic_roughness.is_none()
+            && self.metallic_texture.is_none()
+            && self.roughness_texture.is_none()
+            && self.occlusion.is_none()
+            && self.emissive_texture.is_none()
+            && self.transmission <= 0.01
+            && !self.alpha_blend
+            && !self.alpha_mask
+    }
+
     /// 没有材质声明时的兜底：与第一刀着色器里的冷灰蓝一致，观感不会跳。
     fn fallback(key: usize) -> Self {
         Self {
@@ -668,6 +699,12 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
             }
             covered[start as usize..end as usize].iter_mut().for_each(|flag| *flag = true);
             let material = material_of(doc, dir, part, &mut textures, &mut notes, &mut texture_count);
+            if material.is_placeholder() {
+                // Sponza 自带一个 white.png 的 gi_flag 横幅；不隐藏它会在室内
+                // 中央留下一块纯灰占位面，参考截图里也没有这块内容。
+                notes.push("跳过纯色占位材质部件（white.png / gi_flag）".to_string());
+                continue;
+            }
             push_part(start..end, material, &mut indices, &mut parts);
         }
 

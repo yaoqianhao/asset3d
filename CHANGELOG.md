@@ -17,6 +17,11 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：Sponza 中央灰色占位旗帜
+
+- Sponza 的 `material2`（默认名 `material2`）只引用一张 4×4 的 `white.png`，没有任何 PBR 贴图槽，是导出器留下的 gi_flag/未贴图横幅；视口把它当普通材质，在旗帜中央显示成一块灰面。
+- 场景构建时跳过“默认材质名 + ≤4×4 纯色占位贴图 + 无 PBR 槽”的部件，并记录一条 note；彩旗材质不受影响。
+
 ### 修复：Sponza 室内下方旗帜发灰
 
 - 根因：Sponza 的旗帜材质声明了 `metallicRoughnessTexture`，但没有 `occlusionTexture`；shader 仍把 MR 贴图的 R 通道当 AO。旗帜 ORM 的 R≈0，环境光被乘成 0，背光侧只剩方向光，便呈灰色。
