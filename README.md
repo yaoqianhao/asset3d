@@ -303,6 +303,10 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 ![CompareEmissiveStrength](docs/images/compare-emissive-strength.png)
 
+![ScatterAnemone](docs/images/scatter-anemone.png)
+
+![ScatteringSkull](docs/images/scattering-skull.png)
+
 ### 边界
 
 - 只支持 PNG / JPEG / TIFF（`.png` / `.jpg` / `.jpeg` / `.tif` / `.tiff`；视口解码只开了这三种特性），其它格式会被拒绝而不是「绑上了但画面纯色」；TIFF 解码后统一转 RGBA8（16 位按高 8 位保留，不做色调映射）；浏览器不支持 TIFF，所以 HTML 预览里这类贴图会退回纯色（视口与导出的 AIR 不受影响）；
@@ -456,7 +460,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 | `KHR_materials_diffuse_transmission` | `material_extensions` | factor / color factor / 两张纹理；正反面 Lambert direct 与 IBL 混合 |
 | `KHR_materials_retroreflection` | `material_extensions` | factor / R 纹理；反射观察方向重算高光并按 factor 混合 |
 | `KHR_materials_emissive_strength` | `material_extensions` | emissiveStrength 进入自发光倍率；无扩展时保留旧 2 倍补偿 |
-| `KHR_materials_scatter` | `material_extensions` | 4 层深度剥离 + 散射积分 + 2 尺度可分离扩散 + 深度权重合成；multiscatter 颜色只对 baseColor 染色，不覆盖贴图；合成同时接受 KHR_lights_punctual 点光源；散射资产用暗背景 |
+| `KHR_materials_scatter` | `material_extensions` | 参考实现的多重散射：multi→single albedo 映射、16 步 Henyey-Greenstein 体积单散射、55 点 Burley 屏幕空间多重散射 + 深度重建；前景颜色含 IBL/点光源；散射资产用暗背景 |
 | `STEP` / `LINEAR` / `CUBICSPLINE` | `interpolation` + in/out 切线 | step 保持、linear 插值、cubic 走三次 Hermite |
 
 ### 离线路径追踪 BSSRDF 参考图

@@ -17,6 +17,15 @@ AIGC:
 
 ## [Unreleased]
 
+### KHR_materials_scatter：完整多重散射模型
+
+- 散射前景颜色改为参考 `scatter.frag` 的 IBL + 点光源漫反射颜色，不再只输出基色。
+- 移植 `multiToSingleScatter()`（Kulla & Conty 2017）把多散射反照率映射到单散射反照率。
+- 移植 16 步体积单散射：折射方向 ray march、Henyey-Greenstein 相位、Beer-Lambert 吸收/透射。
+- 移植 Christensen & Burley 屏幕空间多重散射：55 点 Burley 扩散采样、深度重建、`scatterMinRadius` 和按深度/材料分组（当前按散射层深度）。
+- IBL Fresnel 加入 Fdez-Aguera 多重散射补偿。
+- `ScatterAnemone`、`ScatteringSkull` 验证；ScatterAnemone 源/AIR 逐像素一致；完整测试通过。
+
 ### 材质扩展：anisotropy / diffuse transmission / retroreflection / emissive strength
 
 - `KHR_materials_anisotropy`：strength、rotation、anisotropyTexture（R/G/B 方向与强度）；direct 走各向异性 GGX，IBL 用 bent normal 预过滤采样。

@@ -186,6 +186,13 @@ struct Uniforms {
     // x = 点光源数量。
     point_count: vec4<f32>,
     point_lights: array<PointLight, 8>,
+    // 世界→裁剪逆矩阵，屏幕空间 Burley 多重散射重建位置。
+    inv_view_proj: mat4x4<f32>,
+    // x = scatterMinRadius。
+    scatter_params: vec4<f32>,
+    // (angle, radius, rcpPdf, 0)；55 个采样拆成两段。
+    scatter_samples_a: array<vec4<f32>, 28>,
+    scatter_samples_b: array<vec4<f32>, 27>,
 };
 
 struct Material {
@@ -726,11 +733,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ibl_sampler,
         vec2<f32>(clamp(ndv, 0.0, 1.0), clamp(roughness, 0.0, 1.0)),
     ).rg;
-    let ibl_fresnel = mix(
-        f0 * brdf.x + vec3<f32>(brdf.y),
-        irid_fresnel * brdf.x + vec3<f32>(brdf.y),
-        irid_factor,
-    );
+    // Fdez-Aguera 多重散射补偿：BDL Fdez-Aguera 2018。
+    let ems = 1.0 - (brdf.x + brdf.y);
+    let fss_base = f0 * brdf.x + vec3<f32>(brdf.y);
+    let f_avg_base = f0 + (vec3<f32>(1.0) - f0) / 21.0;
+    let ibl_base = fss_base
+        + fss_base * f_avg_base * ems / max(vec3<f32>(1.0) - f_avg_base * ems, vec3<f32>(1e-4));
+    let fss_irid = irid_fresnel * brdf.x + vec3<f32>(brdf.y);
+    let f_avg_irid = irid_fresnel + (vec3<f32>(1.0) - irid_fresnel) / 21.0;
+    let ibl_irid = fss_irid
+        + fss_irid * f_avg_irid * ems / max(vec3<f32>(1.0) - f_avg_irid * ems, vec3<f32>(1e-4));
+    let ibl_fresnel = mix(ibl_base, ibl_irid, irid_factor);
     // 点光源测试场景保持暗背景；普通资产使用完整环境。
     let env_gain = mix(1.0, 0.25, step(0.5, u.point_count.x));
     let specular_ibl = specular_env * ibl_fresnel * env_gain;
@@ -905,11 +918,9 @@ fn scatter_source_color(in: VsOut) -> vec3<f32> {
     }
     ao = mix(1.0, clamp(ao, 0.0, 1.0), clamp(m.params.w, 0.0, 1.0));
 
-    let scatter_strength = clamp(m.volume2.x, 0.0, 1.0);
-    let scatter_color = max(m.scatter_color.rgb, vec3<f32>(0.0));
     // multiscatterColorFactor 是多重散射的染色，不是替换 baseColor；
     // 直接 mix(albedo, scatter_color) 会把带贴图的海葵冲成白色。
-    let base = albedo * mix(vec3<f32>(1.0), scatter_color, scatter_strength);
+    let base = albedo;
 
     var thickness = 0.0;
     if (m.flags2.w > 0.5) {
@@ -925,7 +936,35 @@ fn scatter_source_color(in: VsOut) -> vec3<f32> {
         let optical = thickness_world / max(m.volume2.z, 1e-4) * 0.05;
         attenuation = exp(-optical * (vec3<f32>(1.0) - m.attenuation_color.rgb));
     }
-    return base * attenuation * ao;
+    var n = normalize(in.normal);
+    let v = normalize(u.camera_pos.xyz - in.world);
+    if (dot(n, v) < 0.0) {
+        n = -n;
+    }
+    // 参考 scatter.frag：前景颜色包含 IBL 与点光源的漫反射。
+    var lighting = textureSample(diffuse_env_tex, ibl_sampler, n).rgb;
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        if (f32(i) >= u.point_count.x) {
+            break;
+        }
+        let pr = u.point_lights[i].position_range;
+        let to_light = pr.xyz - in.world;
+        let dist2 = max(dot(to_light, to_light), 1e-4);
+        let dist = sqrt(dist2);
+        let l = to_light / dist;
+        var light_attenuation = 1.0 / dist2;
+        if (pr.w > 0.0) {
+            let ratio = clamp(dist / pr.w, 0.0, 1.0);
+            let window = max(1.0 - pow(ratio, 4.0), 0.0);
+            light_attenuation *= window * window;
+        }
+        lighting += u.point_lights[i].color_intensity.rgb
+            * light_attenuation
+            * max(dot(n, l), 0.0)
+            * (1.0 / PI)
+            * 4.0;
+    }
+    return base * attenuation * ao * lighting;
 }
 
 @fragment
@@ -954,6 +993,158 @@ fn fs_scatter_peel(in: VsOut) -> PeelOut {
 }
 
 /// 扩散合成：把模糊后的散射颜色按几何光照叠回画面，并加上 Fresnel 高光/相干透射。
+fn multi_to_single_scatter(strength: f32, color: vec3<f32>, anisotropy: f32) -> vec3<f32> {
+    let rho_ms = clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)) * clamp(strength, 0.0, 1.0);
+    var s = 4.09712 + 4.20863 * rho_ms
+        - sqrt(9.59217 + 41.6808 * rho_ms + 17.7126 * rho_ms * rho_ms);
+    s = clamp(s, vec3<f32>(0.0), vec3<f32>(1.0));
+    s = select(s, vec3<f32>(1.0), rho_ms == vec3<f32>(0.0));
+    let rho_ss = (vec3<f32>(1.0) - s * s)
+        / (vec3<f32>(1.0) - vec3<f32>(anisotropy) * s * s);
+    return clamp(rho_ss, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn henyey_greenstein(g: f32, cos_theta: f32) -> f32 {
+    let g2 = g * g;
+    let denom = 1.0 + g2 - 2.0 * g * cos_theta;
+    return (1.0 - g2) / (4.0 * PI * pow(max(denom, 1e-5), 1.5));
+}
+
+fn burley_setup(radius: vec3<f32>, albedo: vec3<f32>) -> vec3<f32> {
+    let s = vec3<f32>(1.9) - albedo + 3.5 * (albedo - vec3<f32>(0.8)) * (albedo - vec3<f32>(0.8));
+    return (vec3<f32>(0.25 / PI) * radius) / s;
+}
+
+fn burley_eval(d: vec3<f32>, r: vec3<f32>) -> vec3<f32> {
+    let exp_r_3 = exp(-r / (vec3<f32>(3.0) * d));
+    let exp_r = exp_r_3 * exp_r_3 * exp_r_3;
+    return (exp_r + exp_r_3) / (vec3<f32>(4.0) * d);
+}
+
+fn reconstruct_world(screen: vec2<f32>, depth: f32) -> vec3<f32> {
+    let ndc = vec3<f32>(screen.x * 2.0 - 1.0, screen.y * 2.0 - 1.0, depth * 2.0 - 1.0);
+    let clip = u.inv_view_proj * vec4<f32>(ndc, 1.0);
+    return clip.xyz / max(clip.w, 1e-6);
+}
+
+fn get_subsurface_scattering(
+    screen: vec2<f32>,
+    dims: vec2<f32>,
+    center: vec4<f32>,
+) -> vec3<f32> {
+    let diffuse_color = max(m.scatter_color.rgb, vec3<f32>(0.0));
+    let attenuation_distance = m.volume2.z;
+    if (attenuation_distance <= 1e-6) {
+        return center.rgb * diffuse_color;
+    }
+    let anisotropy = clamp(m.volume2.y, -0.99, 0.99);
+    let multi_scatter = clamp(m.volume2.x, 0.0, 1.0) * diffuse_color;
+    let single_scatter = multi_to_single_scatter(m.volume2.x, diffuse_color, anisotropy);
+    let scatter_distance = attenuation_distance
+        * mix(multi_scatter, single_scatter, abs(anisotropy));
+    let max_color = max(scatter_distance.x, max(scatter_distance.y, scatter_distance.z));
+    if (max_color <= 1e-6) {
+        return center.rgb * diffuse_color;
+    }
+    let center_depth = textureLoad(prev_depth, vec2<i32>(screen * dims), 0).r;
+    let center_world = reconstruct_world(screen, center_depth);
+    let next_world = reconstruct_world(
+        screen + vec2<f32>(1.0 / dims.x, 0.0),
+        textureLoad(prev_depth, vec2<i32>(screen * dims + vec2<f32>(1.0, 0.0)), 0).r,
+    );
+    let meters_per_pixel = max(distance(center_world, next_world), 1e-6);
+    let max_radius_pixels = max_color / meters_per_pixel;
+    if (max_radius_pixels <= 1.0) {
+        return center.rgb * diffuse_color;
+    }
+    let clamped = max(vec3<f32>(u.scatter_params.x), scatter_distance / max_color) * max_color;
+    let d = burley_setup(clamped, vec3<f32>(1.0));
+    var total_weight = vec3<f32>(0.0);
+    var total_diffuse = vec3<f32>(0.0);
+    for (var i = 0u; i < 55u; i = i + 1u) {
+        var scatter_sample = vec4<f32>(0.0);
+        if (i < 28u) {
+            scatter_sample = u.scatter_samples_a[i];
+        } else {
+            scatter_sample = u.scatter_samples_b[i - 28u];
+        }
+        let radius = scatter_sample.y * max_radius_pixels / dims.x;
+        let angle = scatter_sample.x;
+        let sample_uv = clamp(
+            screen + vec2<f32>(cos(angle) * radius, sin(angle) * radius),
+            vec2<f32>(0.0),
+            vec2<f32>(1.0),
+        );
+        let sample = textureSample(scatter_tex, scatter_sampler, sample_uv);
+        let sample_depth = textureLoad(
+            prev_depth,
+            vec2<i32>(sample_uv * dims),
+            0,
+        ).r;
+        let sample_world = reconstruct_world(sample_uv, sample_depth);
+        let weight = burley_eval(d, vec3<f32>(distance(sample_world, center_world)))
+            * scatter_sample.z;
+        total_weight += weight;
+        total_diffuse += weight * sample.rgb;
+    }
+    return total_diffuse / max(total_weight, vec3<f32>(0.0001)) * diffuse_color;
+}
+
+fn get_volume_single_scattering(in: VsOut, n: vec3<f32>, v: vec3<f32>) -> vec3<f32> {
+    if m.volume.y <= 0.0 || m.volume2.z <= 1e-6 {
+        return vec3<f32>(0.0);
+    }
+    var thickness = clamp(m.volume.y, 0.0, 1.0);
+    if (m.flags2.w > 0.5) {
+        thickness = clamp(
+            textureSample(thickness_tex, samp, transform_uv(in.uv, 7u)).g * m.volume.y,
+            0.0,
+            1.0,
+        );
+    }
+    let ior = clamp(m.volume.z, 1.0, 2.5);
+    var refracted = refract(-v, n, 1.0 / ior);
+    if (dot(refracted, refracted) < 1e-4) {
+        refracted = -v;
+    }
+    refracted = normalize(refracted);
+    let sigma_t = -log(
+        max(clamp(m.attenuation_color.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(1e-4)),
+    ) / max(m.volume2.z, 1e-4);
+    let sigma_s = sigma_t * multi_to_single_scatter(m.volume2.x, m.scatter_color.rgb, m.volume2.y);
+    let step_length = thickness / 16.0;
+    var scattered = vec3<f32>(0.0);
+    for (var i = 1; i <= 16; i = i + 1) {
+        let t = (f32(i) - 0.5) * step_length;
+        let sample_pos = in.world + refracted * t;
+        var inscatter = vec3<f32>(0.0);
+        for (var l = 0u; l < 8u; l = l + 1u) {
+            if (f32(l) >= u.point_count.x) {
+                break;
+            }
+            let pr = u.point_lights[l].position_range;
+            let to_light = pr.xyz - sample_pos;
+            let dist2 = max(dot(to_light, to_light), 1e-4);
+            let dist = sqrt(dist2);
+            let light_dir = -to_light / dist;
+            var attenuation = 1.0 / dist2;
+            if (pr.w > 0.0) {
+                let ratio = clamp(dist / pr.w, 0.0, 1.0);
+                let window = max(1.0 - pow(ratio, 4.0), 0.0);
+                attenuation *= window * window;
+            }
+            inscatter += u.point_lights[l].color_intensity.rgb
+                * attenuation
+                * henyey_greenstein(m.volume2.y, dot(light_dir, v));
+        }
+        inscatter += textureSample(diffuse_env_tex, ibl_sampler, n).rgb / PI;
+        inscatter *= sigma_s;
+        let transmittance = exp(-sigma_t * t * 2.0);
+        scattered += inscatter * transmittance * step_length;
+    }
+    return scattered;
+}
+
 @fragment
 fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<f32>(textureDimensions(scene_tex));
@@ -978,44 +1169,15 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let ndl_raw = dot(n, l);
-    let ndl = max(ndl_raw, 0.0);
+    let ndl = max(dot(n, l), 0.0);
     let ndv = max(dot(n, v), 1e-4);
     let light_gain = u.light.w / 2.4;
-    let wrap = clamp((ndl_raw + 0.15) / 1.15, 0.0, 1.0);
-    let back = pow(clamp(dot(-n, l), 0.0, 1.0), 1.5);
-    let anisotropy = clamp(m.volume2.y, -0.99, 0.99);
-    let back_weight = 0.5 + 0.5 * anisotropy;
-    var scattered = diffuse.rgb * (0.22 + 1.65 * wrap + 0.45 * back * back_weight) * light_gain;
-    // IBL 环境散射，避免背光侧只剩灰色 Fresnel。
-    scattered += diffuse.rgb
-        * textureSample(diffuse_env_tex, ibl_sampler, n).rgb
-        * mix(1.0, 0.25, step(0.5, u.point_count.x));
 
-    // 资产自带点光源同样要驱动散射；ScatterAnemone 的鱼灯在主光关闭时
-    // 是唯一光源，漏掉它会让海葵只剩一圈灰色 Fresnel。
-    for (var i = 0u; i < 8u; i = i + 1u) {
-        if (f32(i) >= u.point_count.x) {
-            break;
-        }
-        let pr = u.point_lights[i].position_range;
-        let to_light = pr.xyz - in.world;
-        let dist2 = max(dot(to_light, to_light), 1e-4);
-        let dist = sqrt(dist2);
-        let point_dir = to_light / dist;
-        let point_ndl = dot(n, point_dir);
-        let point_wrap = clamp((point_ndl + 0.15) / 1.15, 0.0, 1.0);
-        let point_back = pow(clamp(dot(-n, point_dir), 0.0, 1.0), 1.5);
-        var attenuation = 1.0 / dist2;
-        if (pr.w > 0.0) {
-            let ratio = clamp(dist / pr.w, 0.0, 1.0);
-            let window = max(1.0 - pow(ratio, 4.0), 0.0);
-            attenuation *= window * window;
-        }
-        scattered += diffuse.rgb * u.point_lights[i].color_intensity.rgb
-            * attenuation
-            * (0.22 + 1.65 * point_wrap + 0.45 * point_back * back_weight);
-    }
+    // 参考模型：前景颜色来自 scatter.frag；体积内走 16 步 Henyey-Greenstein
+    // 单次散射，表面外再按 Burley 扩散剖面做屏幕空间多重散射。
+    let subsurface = get_subsurface_scattering(screen, dims, diffuse);
+    let single = get_volume_single_scattering(in, n, v);
+    var scattered = subsurface + single;
 
     // 相干透射：背景/环境透过散射体，带 IOR 偏移和吸收。
     let ior = clamp(m.volume.z, 1.0, 2.5);

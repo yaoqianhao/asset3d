@@ -85,6 +85,7 @@ const TIMELINE_TRACK_COLOR: [f32; 3] = [0.06, 0.07, 0.09];
 const TIMELINE_FILL_COLOR: [f32; 3] = [1.0, 0.62, 0.24];
 
 const MAX_POINT_LIGHTS: usize = 8;
+const SCATTER_SAMPLES_COUNT: usize = 55;
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -106,6 +107,14 @@ struct Uniforms {
     /// x = 点光源数量。
     point_count: [f32; 4],
     point_lights: [PointLightUniform; MAX_POINT_LIGHTS],
+    /// 世界→裁剪的逆矩阵，供屏幕空间 Burley 多重散射重建世界位置。
+    inv_view_proj: [[f32; 4]; 4],
+    /// x = scatterMinRadius。
+    scatter_params: [f32; 4],
+    /// (angle, radius, rcpPdf, 0)。bytemuck 的数组 Pod 上限是 32，
+    /// 55 个采样拆成两段。
+    scatter_samples_a: [[f32; 4]; 28],
+    scatter_samples_b: [[f32; 4]; 27],
 }
 
 /// 逐分区的材质参数。16 字节对齐（`vec4`）是 uniform 布局的硬要求，
@@ -186,6 +195,63 @@ fn uv_uniform(uv: &[UvTransform; UV_SLOT_COUNT]) -> [[f32; 4]; 16] {
         ];
     }
     out
+}
+
+/// 参考 `glTF-Sample-Renderer` 的 55 个 Burley 屏幕空间采样点。
+fn scatter_samples() -> ([[f32; 4]; 28], [[f32; 4]; 27], f32) {
+    let d = burley_setup(1.0, 1.0);
+    let golden_angle = std::f32::consts::PI * (3.0 - 5.0_f32.sqrt());
+    let mut out_a = [[0.0f32; 4]; 28];
+    let mut out_b = [[0.0f32; 4]; 27];
+    let mut min_radius = 1.0f32;
+    for i in 0..SCATTER_SAMPLES_COUNT {
+        let theta = golden_angle * i as f32 + std::f32::consts::TAU * 0.5;
+        let x = (0.5 + i as f32) / SCATTER_SAMPLES_COUNT as f32;
+        let r = burley_sample(d, x);
+        min_radius = min_radius.min(r);
+        let pdf = burley_eval(d, r) / 0.9963790093708328;
+        let sample = [theta, r, 1.0 / pdf.max(1e-8), 0.0];
+        if i < 28 {
+            out_a[i] = sample;
+        } else {
+            out_b[i - 28] = sample;
+        }
+    }
+    (out_a, out_b, min_radius.max(0.00001))
+}
+
+fn burley_setup(radius: f32, albedo: f32) -> f32 {
+    let s = 1.9 - albedo + 3.5 * (albedo - 0.8) * (albedo - 0.8);
+    (0.25 / std::f32::consts::PI * radius) / s
+}
+
+fn burley_sample(d: f32, x: f32) -> f32 {
+    let x = x * 0.9963790093708328;
+    let mut r = if x <= 0.9 {
+        (x * x * 2.4).exp() - 1.0
+    } else {
+        15.0
+    };
+    for _ in 0..10 {
+        let exp_r_3 = (-r / 3.0).exp();
+        let exp_r = exp_r_3 * exp_r_3 * exp_r_3;
+        let f = 1.0 - 0.25 * exp_r - 0.75 * exp_r_3 - x;
+        let f_ = 0.25 * exp_r + 0.25 * exp_r_3;
+        if f.abs() < 1e-6 || f_ == 0.0 {
+            break;
+        }
+        r = (r - f / f_).max(0.0);
+    }
+    r * d
+}
+
+fn burley_eval(d: f32, r: f32) -> f32 {
+    if r >= 16.0 * d {
+        return 0.0;
+    }
+    let exp_r_3 = (-r / (3.0 * d)).exp();
+    let exp_r = exp_r_3 * exp_r_3 * exp_r_3;
+    (exp_r + exp_r_3) / (8.0 * std::f32::consts::PI * d)
 }
 
 /// 参考地板的顶点：位置 + 顶点色。与网格分开布局——网格线不需要 UV，
@@ -1857,7 +1923,8 @@ impl Gfx {
             &device,
             &composite_layout,
             &scene_color_view,
-            &scatter_b_view,
+            &peel_color_views[0],
+            &peel_depth_views[0],
             &scene_sampler,
         );
 
@@ -2788,7 +2855,8 @@ impl Gfx {
             &self.device,
             &self.composite_layout,
             &self.scene_color_view,
-            &self.scatter_b_view,
+            &self.peel_color_views[0],
+            &self.peel_depth_views[0],
             &self.scene_sampler,
         );
         self.configured = true;
@@ -2857,8 +2925,10 @@ impl Gfx {
                 point_count += 1;
             }
         }
+        let view_proj = camera.view_proj(aspect);
+        let (scatter_samples_a, scatter_samples_b, scatter_min_radius) = scatter_samples();
         let uniforms = Uniforms {
-            view_proj: camera.view_proj(aspect).to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
             light: [light_dir.x, light_dir.y, light_dir.z, light_intensity],
             camera_pos: {
                 let eye = camera.eye();
@@ -2866,6 +2936,10 @@ impl Gfx {
             },
             point_count: [point_count as f32, 0.0, 0.0, 0.0],
             point_lights,
+            inv_view_proj: view_proj.inverse().to_cols_array_2d(),
+            scatter_params: [scatter_min_radius, 0.0, 0.0, 0.0],
+            scatter_samples_a,
+            scatter_samples_b,
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
@@ -3863,6 +3937,16 @@ fn create_composite_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
                 ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                 count: None,
             },
+            wgpu::BindGroupLayoutEntry {
+                binding: 4,
+                visibility: wgpu::ShaderStages::FRAGMENT,
+                ty: wgpu::BindingType::Texture {
+                    sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                    view_dimension: wgpu::TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            },
         ],
     })
 }
@@ -3872,6 +3956,7 @@ fn create_composite_bind(
     layout: &wgpu::BindGroupLayout,
     scene: &wgpu::TextureView,
     scatter: &wgpu::TextureView,
+    depth: &wgpu::TextureView,
     sampler: &wgpu::Sampler,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -3893,6 +3978,10 @@ fn create_composite_bind(
             wgpu::BindGroupEntry {
                 binding: 3,
                 resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(depth),
             },
         ],
     })
