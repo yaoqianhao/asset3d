@@ -174,7 +174,29 @@ struct PointLight {
     position_range: vec4<f32>,
     // rgb = color * intensity。
     color_intensity: vec4<f32>,
+    // spot：xyz = 世界方向，w = innerConeCos；point 时 w=2 表示不是 spot。
+    direction_inner: vec4<f32>,
+    // x = outerConeCos。
+    outer_cone: vec4<f32>,
 };
+
+fn spot_attenuation(light: PointLight, to_light: vec3<f32>) -> f32 {
+    let inner = light.direction_inner.w;
+    if (inner > 1.5) {
+        return 1.0;
+    }
+    let direction = normalize(light.direction_inner.xyz);
+    let cos_angle = dot(direction, normalize(-to_light));
+    let outer = light.outer_cone.x;
+    if (cos_angle <= outer) {
+        return 0.0;
+    }
+    if (cos_angle < inner) {
+        let t = (cos_angle - outer) / max(inner - outer, 1e-5);
+        return t * t;
+    }
+    return 1.0;
+}
 
 struct Uniforms {
     view_proj: mat4x4<f32>,
@@ -658,6 +680,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let window = max(1.0 - pow(ratio, 4.0), 0.0);
                 attenuation *= window * window;
             }
+            attenuation *= spot_attenuation(u.point_lights[i], to_light);
             // 与 Sample Viewer 的曝光观感对齐：点光源亮度在简单 Reinhard
             // 色调映射下需要约 4 倍补偿，否则光斑偏小、颜色偏灰。
             point_direct += diffuse * u.point_lights[i].color_intensity.rgb * attenuation * point_ndl * 4.0;
@@ -679,6 +702,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let window = max(1.0 - pow(ratio, 4.0), 0.0);
                 attenuation *= window * window;
             }
+            attenuation *= spot_attenuation(u.point_lights[i], to_light);
             point_direct += diffuse_transmission_color
                 * (1.0 - metallic)
                 * (1.0 / PI)
@@ -958,6 +982,7 @@ fn scatter_source_color(in: VsOut) -> vec3<f32> {
             let window = max(1.0 - pow(ratio, 4.0), 0.0);
             light_attenuation *= window * window;
         }
+        light_attenuation *= spot_attenuation(u.point_lights[i], to_light);
         lighting += u.point_lights[i].color_intensity.rgb
             * light_attenuation
             * max(dot(n, l), 0.0)
@@ -1154,6 +1179,7 @@ fn get_volume_single_scattering(in: VsOut, n: vec3<f32>, v: vec3<f32>) -> vec3<f
                 let window = max(1.0 - pow(ratio, 4.0), 0.0);
                 attenuation *= window * window;
             }
+            attenuation *= spot_attenuation(u.point_lights[l], to_light);
             inscatter += u.point_lights[l].color_intensity.rgb
                 * attenuation
                 * henyey_greenstein(m.volume2.y, dot(light_dir, v));

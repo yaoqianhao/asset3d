@@ -136,12 +136,13 @@ pub fn import(
                 .pointer("/extensions/KHR_lights_punctual/light")
                 .and_then(Value::as_u64)? as usize;
             let light = lights.get(index)?;
-            if light.get("type").and_then(Value::as_str).unwrap_or("point") != "point" {
+            let kind = light.get("type").and_then(Value::as_str).unwrap_or("point");
+            if kind != "point" && kind != "spot" {
                 return None;
             }
             Some(crate::air::AirLight {
                 node: node_index as u32,
-                kind: "point".to_string(),
+                kind: kind.to_string(),
                 name: light.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
                 color: read_fixed(light.get("color"), 3, 1.0),
                 intensity: light
@@ -154,6 +155,16 @@ pub fn import(
                     .and_then(Value::as_f64)
                     .unwrap_or(0.0)
                     .max(0.0) as f32,
+                inner_cone_angle: light
+                    .pointer("/spot/innerConeAngle")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .clamp(0.0, std::f64::consts::FRAC_PI_2) as f32,
+                outer_cone_angle: light
+                    .pointer("/spot/outerConeAngle")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(std::f64::consts::FRAC_PI_4)
+                    .clamp(0.0, std::f64::consts::FRAC_PI_2) as f32,
             })
         })
         .collect();

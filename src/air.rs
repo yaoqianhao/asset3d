@@ -156,6 +156,11 @@ pub struct AirLight {
     /// 0 表示没有距离截断。
     #[serde(default)]
     pub range: f32,
+    /// node 局部 -Z 方向为 spot 光方向。
+    #[serde(default)]
+    pub inner_cone_angle: f32,
+    #[serde(default)]
+    pub outer_cone_angle: f32,
 }
 
 fn default_light_color() -> [f32; 3] {

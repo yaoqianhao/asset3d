@@ -387,11 +387,18 @@ pub struct NodeInstance {
 /// 场景内点光源（世界空间）。
 #[derive(Debug, Clone)]
 pub struct SceneLight {
+    /// 挂载节点，用于按 `KHR_node_visibility` 动态显示/隐藏。
+    pub node: u32,
     pub position: Vec3,
+    /// spot 光为节点局部 -Z 的世界方向；point 光为 0。
+    pub direction: Vec3,
     pub color: Vec3,
     pub intensity: f32,
     /// 0 = 无距离截断。
     pub range: f32,
+    pub spot: bool,
+    pub inner_cone: f32,
+    pub outer_cone: f32,
 }
 
 pub struct Scene {
@@ -835,14 +842,22 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
         .filter_map(|light| {
             let world = world_matrix(doc, light.node as usize, &mut cache, 0);
             let position = world.transform_point3(Vec3::ZERO);
+            let direction = world
+                .transform_vector3(Vec3::new(0.0, 0.0, -1.0))
+                .normalize_or_zero();
             if !position.is_finite() {
                 return None;
             }
             Some(SceneLight {
+                node: light.node,
                 position,
+                direction,
                 color: Vec3::from_array(light.color),
                 intensity: light.intensity.max(0.0),
                 range: light.range.max(0.0),
+                spot: light.kind == "spot",
+                inner_cone: light.inner_cone_angle.max(0.0),
+                outer_cone: light.outer_cone_angle.max(0.0),
             })
         })
         .collect();

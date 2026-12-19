@@ -94,6 +94,10 @@ struct PointLightUniform {
     position_range: [f32; 4],
     /// rgb = color * intensity。
     color_intensity: [f32; 4],
+    /// spot：xyz = 世界方向，w = innerConeCos；point 时 w=2 表示不是 spot。
+    direction_inner: [f32; 4],
+    /// x = outerConeCos；其余未用。
+    outer_cone: [f32; 4],
 }
 
 #[repr(C)]
@@ -3010,7 +3014,18 @@ impl Gfx {
         let mut point_lights = [PointLightUniform::zeroed(); MAX_POINT_LIGHTS];
         let mut point_count = 0usize;
         if let Some(scene) = &self.scene {
-            for light in scene.lights.iter().take(MAX_POINT_LIGHTS) {
+            for light in scene
+                .lights
+                .iter()
+                .filter(|light| {
+                    scene
+                        .node_visible
+                        .get(light.node as usize)
+                        .copied()
+                        .unwrap_or(true)
+                })
+                .take(MAX_POINT_LIGHTS)
+            {
                 point_lights[point_count].position_range = [
                     light.position.x,
                     light.position.y,
@@ -3023,6 +3038,20 @@ impl Gfx {
                     light.color.z * light.intensity,
                     0.0,
                 ];
+                if light.spot {
+                    let inner = light.inner_cone.cos().clamp(-1.0, 1.0);
+                    let outer = light.outer_cone.cos().clamp(-1.0, 1.0);
+                    point_lights[point_count].direction_inner = [
+                        light.direction.x,
+                        light.direction.y,
+                        light.direction.z,
+                        inner,
+                    ];
+                    point_lights[point_count].outer_cone = [outer, 0.0, 0.0, 0.0];
+                } else {
+                    point_lights[point_count].direction_inner = [0.0, 0.0, 0.0, 2.0];
+                    point_lights[point_count].outer_cone = [0.0; 4];
+                }
                 point_count += 1;
             }
         }

@@ -17,6 +17,16 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：LightVisibility 无显示
+
+- `KHR_lights_punctual` 现在支持 `spot` 光源：
+  - 解析 `type: "spot"`、`innerConeAngle`、`outerConeAngle`；
+  - 用节点世界变换计算局部 `-Z` 世界方向；
+  - direct/IBL/scatter 路径加入参考实现的 spot 锥衰减 `((cosθ-cosOuter)/(cosInner-cosOuter))²`。
+- 光源渲染时按节点 `KHR_node_visibility` 动态过滤；`KHR_animation_pointer` 驱动 `own_visible` 后，蓝色 spot 每 0.5 秒隐藏/显示。
+- `LightVisibility` 不再显示红色不可见光源；绿色常亮、蓝色按动画闪烁。
+- 源/AIR 渲染逐像素一致；完整测试通过；dist 重新打包。
+
 ### 散射：独立 framebuffer 与 material ID 分组
 
 - 新增独立 `scatter_front` framebuffer：
