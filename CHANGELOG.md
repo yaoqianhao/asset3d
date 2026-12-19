@@ -17,6 +17,27 @@ AIGC:
 
 ## [Unreleased]
 
+### 渲染质量：mipmap、4x MSAA、HDR 与程序化 IBL
+
+参考 `glTF-Sample-Renderer` 的渲染路径，分两阶段补齐视口质量：
+
+**Phase 1：抗锯齿、纹理过滤与色调映射**
+
+- 贴图上传时生成完整 2x2 box mip 链，材质采样器启用 trilinear 过滤，消除远处摩尔纹。
+- 不透明/alpha 几何走 4x MSAA，resolve 到单采样 HDR `scene_color`；额外写一条单采样深度预通道供透射与叠加层继承。
+- `scene_color` 改为线性 `Rgba16Float`，opaque/alpha 输出线性 HDR；透射、散射合成、alpha 最终合成和 blit 统一做 **Khronos PBR Neutral** 色调映射（默认曝光 1.0）。
+- unlit 通过 alpha 低位标记跳过色调映射，标签不被 filmic 压暗。
+
+**Phase 2：split-sum 环境 IBL**
+
+- 启动时程序化生成摄影棚 HDR 环境：
+  - 16×16 漫反射辐照度立方体贴图（余弦加权积分，预除 π）；
+  - 5 级 GGX 预过滤高光立方体贴图（64→4）；
+  - 64×64 BRDF LUT。
+- 主 PBR 着色使用 `diffuse IBL + specular IBL (BRDF LUT)`，替代原来的程序化天空/高光近似；alpha 与散射路径也读取同一环境。
+- IBL 贴图通过材质 bind group 的 11-14 号绑定共享；点光源测试场景保持较低环境增益（0.25）。
+- 源文件/AIR 截图逐像素一致；完整测试通过。
+
 ### 修复：ScatterAnemone 预览无颜色
 
 - `scatter_source_color` 用 `mix(albedo, multiscatterColorFactor, strength)` 直接覆盖了 baseColor；该资产 `scatterStrength=1`、颜色为白色，海葵贴图被冲成白色。改为用 `multiscatterColorFactor` 对 albedo 染色，保留 baseColor 贴图。

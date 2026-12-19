@@ -15,6 +15,7 @@
 pub mod audit;
 pub mod camera;
 pub mod gfx;
+pub mod ibl;
 pub mod protocol;
 pub mod scene;
 pub mod shot;

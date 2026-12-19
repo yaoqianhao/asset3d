@@ -20,6 +20,25 @@
 
 const PI: f32 = 3.14159265;
 
+/// Khronos PBR Neutral 色调映射；与 glTF Sample Viewer 默认值一致。
+/// 最终 surface 是 sRGB 格式，这里只输出线性值，由硬件做 sRGB 编码。
+fn tonemap_pbr_neutral(color: vec3<f32>) -> vec3<f32> {
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color.r, min(color.g, color.b));
+    let offset = select(x - 6.25 * x * x, 0.04, x >= 0.08);
+    let c = color - vec3<f32>(offset);
+    let peak = max(c.r, max(c.g, c.b));
+    if (peak < start_compression) {
+        return max(c, vec3<f32>(0.0));
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    let compressed = c * (new_peak / peak);
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(compressed, vec3<f32>(new_peak), g);
+}
+
 struct PointLight {
     // xyz = 世界坐标，w = range（0 = 无截断）。
     position_range: vec4<f32>,
@@ -83,6 +102,10 @@ struct Material {
 @group(1) @binding(8) var emissive_tex: texture_2d<f32>;
 @group(1) @binding(9) var thickness_tex: texture_2d<f32>;
 @group(1) @binding(10) var transmission_tex: texture_2d<f32>;
+@group(1) @binding(11) var diffuse_env_tex: texture_cube<f32>;
+@group(1) @binding(12) var specular_env_tex: texture_cube<f32>;
+@group(1) @binding(13) var brdf_lut_tex: texture_2d<f32>;
+@group(1) @binding(14) var ibl_sampler: sampler;
 // 全体关节矩阵，按顶点里的索引随机访问。运行时长度数组，容量由缓冲大小决定。
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 // 透射 pass 专用：不透明场景的屏幕颜色。
@@ -237,7 +260,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     if (m.alpha.z > 0.5) {
-        return vec4<f32>(albedo, 1.0);
+        // alpha < 0.5 作为「跳过色调映射」的标记，供最终 blit 识别 unlit。
+        return vec4<f32>(albedo, 0.0);
     }
     var metallic = m.params.x;
     var roughness = clamp(m.params.y, 0.04, 1.0);
@@ -324,30 +348,35 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
     let direct = direct_main + point_direct;
-    // 程序化环境反射：金属没有漫反射，只靠方向光时背光面会变成死黑
-    // （Suzanne 的眼睛、金戒指等样本会失去基色）。用天空/地面渐变 + 高光方向
-    // 近似一张简单环境图，按 Fresnel 和粗糙度衰减后叠进去。
+    // split-sum IBL：漫反射辐照度 + GGX 预过滤高光 + BRDF LUT。
     let r = reflect(-v, n);
-    let sky = mix(vec3<f32>(0.10, 0.12, 0.16), vec3<f32>(0.72, 0.78, 0.88), clamp(r.y * 0.5 + 0.5, 0.0, 1.0));
-    let env_sun = pow(max(r.y, 0.0), 4.0) * vec3<f32>(1.1, 0.95, 0.75);
-    let env_color = sky + env_sun;
-    let env_fresnel = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - ndv, 5.0);
-    let env_spec = env_color * env_fresnel * (1.0 - roughness * 0.75) * 0.65;
+    let diffuse_env = textureSample(diffuse_env_tex, ibl_sampler, n).rgb;
+    let specular_env = textureSampleLevel(
+        specular_env_tex,
+        ibl_sampler,
+        r,
+        roughness * 4.0,
+    ).rgb;
+    let brdf = textureSample(
+        brdf_lut_tex,
+        ibl_sampler,
+        vec2<f32>(clamp(ndv, 0.0, 1.0), clamp(roughness, 0.0, 1.0)),
+    ).rg;
+    let ibl_fresnel = f0 * brdf.x + vec3<f32>(brdf.y);
+    // 点光源测试场景保持暗背景；普通资产使用完整环境。
+    let env_gain = mix(1.0, 0.25, step(0.5, u.point_count.x));
+    let specular_ibl = specular_env * ibl_fresnel * env_gain;
     // KHR_materials_sheen：掠射角丝光，按 sheenRoughness 做简单像素近似。
     let sheen_lobe = pow(1.0 - ndv, 3.0) * m.sheen.rgb * (1.0 - m.sheen.w * 0.7) * 0.5;
-    // 有资产自带点光源时把环境底噪压低，否则颜色会被灰色环境冲淡；
-    // 没有点光源时保持原来的 0.35 补光。
-    let ambient_base = mix(0.35, 0.08, step(0.5, u.point_count.x));
-    let ambient = albedo * (1.0 - metallic) * ambient_base * occlusion + env_spec + sheen_lobe;
+    let diffuse_ibl = diffuse_env * albedo * (1.0 - metallic) * occlusion * env_gain;
+    let ambient = diffuse_ibl + specular_ibl * occlusion + sheen_lobe;
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
-    let rim = pow(1.0 - ndv, 3.0) * 0.10;
+    let rim = pow(1.0 - ndv, 3.0) * 0.02;
 
     // 自发光略微提亮：样本里的热煤/灯罩在 tone mapping 后比纯 PBR 更亮，
     // 不提这一档红色煤火会显得发灰，热折射少了“热源”。
     var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
-    // 轻量色调映射：高光不至于爆成一片白；emissive 很强时也还能看出形状。
-    color = color / (color + vec3<f32>(1.0));
-    // alpha 恒为 1：本刀不做透明排序，半透明资产按不透明画（只取它的颜色）。
+    // 场景目标是线性 HDR；色调映射统一放在 tonemap pass / 最终合成。
     return vec4<f32>(color, 1.0);
 }
 
@@ -426,13 +455,11 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
         emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 6u)).rgb;
     }
     color = color + specular + emissive * 2.0;
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(tonemap_pbr_neutral(color), 1.0);
 }
 
-/// alphaMode: BLEND 的透明混合分支：基色贴图的 alpha 决定覆盖率，
-/// 颜色做轻量 PBR + 自发光，管线用 ALPHA_BLENDING 且不写深度。
-@fragment
-fn fs_alpha(in: VsOut) -> @location(0) vec4<f32> {
+/// alphaMode: BLEND 的颜色计算；管线用 ALPHA_BLENDING 且不写深度。
+fn alpha_shade(in: VsOut) -> vec4<f32> {
     let uv_base = transform_uv(in.uv, 0u);
     var base = m.base_color;
     if (m.flags.x > 0.5) {
@@ -454,11 +481,26 @@ fn fs_alpha(in: VsOut) -> @location(0) vec4<f32> {
         emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 2u)).rgb;
     }
     let direct = diffuse * vec3<f32>(1.0) * u.light.w * ndl;
-    let ambient = albedo * (1.0 - metallic) * 0.35;
+    let env_gain = mix(1.0, 0.25, step(0.5, u.point_count.x));
+    let ambient = textureSample(diffuse_env_tex, ibl_sampler, n).rgb
+        * albedo
+        * (1.0 - metallic)
+        * env_gain;
     let rim = pow(1.0 - ndv, 3.0) * 0.08;
     var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
-    color = color / (color + vec3<f32>(1.0));
     return vec4<f32>(color, clamp(base.a, 0.0, 1.0));
+}
+
+@fragment
+fn fs_alpha(in: VsOut) -> @location(0) vec4<f32> {
+    return alpha_shade(in);
+}
+
+/// 最终 surface 上的 alpha 混合：同一套着色，但先做色调映射。
+@fragment
+fn fs_alpha_final(in: VsOut) -> @location(0) vec4<f32> {
+    let shaded = alpha_shade(in);
+    return vec4<f32>(tonemap_pbr_neutral(shaded.rgb), shaded.a);
 }
 
 /// 扩散预通道：只输出散射源颜色 + 覆盖掩码，不在这里做方向光。
@@ -561,8 +603,10 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let anisotropy = clamp(m.volume2.y, -0.99, 0.99);
     let back_weight = 0.5 + 0.5 * anisotropy;
     var scattered = diffuse.rgb * (0.22 + 1.65 * wrap + 0.45 * back * back_weight) * light_gain;
-    // 少量环境散射，避免背光侧只剩灰色 Fresnel。
-    scattered += diffuse.rgb * mix(0.35, 0.08, step(0.5, u.point_count.x));
+    // IBL 环境散射，避免背光侧只剩灰色 Fresnel。
+    scattered += diffuse.rgb
+        * textureSample(diffuse_env_tex, ibl_sampler, n).rgb
+        * mix(1.0, 0.25, step(0.5, u.point_count.x));
 
     // 资产自带点光源同样要驱动散射；ScatterAnemone 的鱼灯在主光关闭时
     // 是唯一光源，漏掉它会让海葵只剩一圈灰色 Fresnel。
@@ -615,8 +659,5 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let mask = clamp(diffuse.a, 0.0, 1.0);
     var color = mix(transmitted, scattered + max(m.scatter_color.rgb, vec3<f32>(0.0)) * 0.05, mask);
     color = color + vec3<f32>(spec * 0.9 + rim);
-    let luma = dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
-    color = max(mix(vec3<f32>(luma), color, 1.30), vec3<f32>(0.0));
-    color = color / (color + vec3<f32>(1.0));
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(tonemap_pbr_neutral(color), 1.0);
 }

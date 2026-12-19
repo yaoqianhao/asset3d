@@ -106,6 +106,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "gltf",
+ "half",
  "image",
  "pollster",
  "serde",

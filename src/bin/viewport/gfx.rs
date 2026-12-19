@@ -44,6 +44,10 @@ const CLEAR_TRANSMISSION: wgpu::Color = wgpu::Color {
 
 /// 深度格式：32 位比 24 位省心（不需要 pack 到 depth24plus-stencil8 的对齐要求）。
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+/// 场景颜色使用线性 HDR；色调映射与 sRGB 编码留到合成/后处理阶段。
+const SCENE_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
+/// 不透明几何走 4x MSAA，再 resolve 到单采样 `scene_color`。
+const MSAA_SAMPLES: u32 = 4;
 
 /// 方向光（世界空间，指向光源）。固定一个斜上方主光，够看清体积即可。
 const LIGHT: [f32; 4] = [0.45, 0.8, 0.38, 0.0];
@@ -60,6 +64,7 @@ const OVERLAY_SHADER: &str = include_str!("overlay.wgsl");
 
 /// GUI 覆盖层着色器：把 GDI 画好的整屏位图贴回去（见 `ui.wgsl`）。
 const UI_SHADER: &str = include_str!("ui.wgsl");
+const TONEMAP_SHADER: &str = include_str!("tonemap.wgsl");
 const BLUR_SHADER: &str = include_str!("blur.wgsl");
 const INTEGRATE_SHADER: &str = include_str!("integrate.wgsl");
 
@@ -283,6 +288,14 @@ pub struct Gfx {
     /// 纯黑：自发光槽的兜底。
     black_view: wgpu::TextureView,
     sampler: wgpu::Sampler,
+    /// 程序化 IBL 贴图（漫反射 / GGX 预过滤 / BRDF LUT）。
+    ibl_diffuse: wgpu::Texture,
+    ibl_diffuse_view: wgpu::TextureView,
+    ibl_specular: wgpu::Texture,
+    ibl_specular_view: wgpu::TextureView,
+    ibl_brdf: wgpu::Texture,
+    ibl_brdf_view: wgpu::TextureView,
+    ibl_sampler: wgpu::Sampler,
     /// 默认材质的 bind group：场景没有分区（或分区不完整）时直接用它。
     fallback_bind: wgpu::BindGroup,
     /// 骨骼绑定（group 2）的布局。管线要求 group 2 必须绑上，所以每个场景
@@ -294,10 +307,21 @@ pub struct Gfx {
     scene_color: wgpu::Texture,
     scene_color_view: wgpu::TextureView,
     scene_color_bind: wgpu::BindGroup,
+    /// 4x MSAA 颜色/深度目标；resolve 到 `scene_color`。
+    msaa_color: wgpu::Texture,
+    msaa_color_view: wgpu::TextureView,
+    msaa_depth: wgpu::Texture,
+    msaa_depth_view: wgpu::TextureView,
+    /// 只写深度的单采样 opaque 预通道，供后续透射/叠加层继承。
+    opaque_depth_pipeline: wgpu::RenderPipeline,
     scene_sampler: wgpu::Sampler,
     transmission_pipeline: wgpu::RenderPipeline,
     /// `alphaMode: BLEND` 的透明混合管线（不写深度）。
     alpha_pipeline: wgpu::RenderPipeline,
+    /// 最终 surface 上的 alpha 混合管线（单采样 + 色调映射）。
+    alpha_final_pipeline: wgpu::RenderPipeline,
+    /// HDR scene_color -> sRGB surface 的色调映射 blit。
+    tonemap_pipeline: wgpu::RenderPipeline,
     /// 透射/散射材质的深度预通道：只写深度，保证颜色阶段每个像素只画最近的一层。
     transmission_depth_pipeline: wgpu::RenderPipeline,
     /// 深度剥离 + 扩散：每层颜色/深度，积分后再做可分离模糊。
@@ -483,6 +507,33 @@ impl Gfx {
                 texture_entry(8),
                 texture_entry(9),
                 texture_entry(10),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 11,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 12,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                texture_entry(13),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 14,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -507,6 +558,8 @@ impl Gfx {
             mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+
+        let ibl = super::ibl::create(&device, &queue);
 
         let fallback_bind = {
             let material = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -576,6 +629,22 @@ impl Gfx {
                     wgpu::BindGroupEntry {
                         binding: 10,
                         resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 11,
+                        resource: wgpu::BindingResource::TextureView(&ibl.diffuse_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 12,
+                        resource: wgpu::BindingResource::TextureView(&ibl.specular_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 13,
+                        resource: wgpu::BindingResource::TextureView(&ibl.brdf_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 14,
+                        resource: wgpu::BindingResource::Sampler(&ibl.sampler),
                     },
                 ],
             })
@@ -650,7 +719,7 @@ impl Gfx {
                 entry_point: "fs_main",
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
+                    format: SCENE_FORMAT,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -673,7 +742,10 @@ impl Gfx {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                ..Default::default()
+            },
             multiview: None,
             cache: None,
         });
@@ -721,7 +793,7 @@ impl Gfx {
                 entry_point: "fs_grid",
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
-                    format,
+                    format: SCENE_FORMAT,
                     blend: Some(wgpu::BlendState::REPLACE),
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
@@ -742,7 +814,10 @@ impl Gfx {
                 stencil: wgpu::StencilState::default(),
                 bias: wgpu::DepthBiasState::default(),
             }),
-            multisample: wgpu::MultisampleState::default(),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                ..Default::default()
+            },
             multiview: None,
             cache: None,
         });
@@ -941,6 +1016,35 @@ impl Gfx {
             multiview: None,
             cache: None,
         });
+        let tonemap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("asset3d-viewport-tonemap-shader"),
+            source: wgpu::ShaderSource::Wgsl(TONEMAP_SHADER.into()),
+        });
+        let tonemap_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("asset3d-viewport-tonemap-pipeline"),
+            layout: Some(&ui_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &tonemap_shader,
+                entry_point: "vs_tonemap",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &tonemap_shader,
+                entry_point: "fs_tonemap",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
         let ui_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("asset3d-viewport-ui-sampler"),
             // 位图与屏幕像素一一对应：最近邻就够，还能避免 1px 线被插值糊掉。
@@ -965,6 +1069,8 @@ impl Gfx {
         let (scene_color, scene_color_view) = create_scene_color(&device, &config);
         let scene_color_bind =
             create_scene_color_bind(&device, &ui_layout, &scene_color_view, &scene_sampler);
+        let (msaa_color, msaa_color_view, msaa_depth, msaa_depth_view) =
+            create_msaa_targets(&device, &config);
         let transmission_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("asset3d-viewport-transmission-pipeline-layout"),
             bind_group_layouts: &[&bind_group_layout, &material_layout, &bone_layout, &ui_layout],
@@ -1071,6 +1177,72 @@ impl Gfx {
                 entry_point: "fs_alpha",
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
                 targets: &[Some(wgpu::ColorTargetState {
+                    format: SCENE_FORMAT,
+                    blend: Some(wgpu::BlendState {
+                        color: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::SrcAlpha,
+                            dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                        // 颜色混合，但 alpha 标记强制为 1，避免破坏 unlit 的
+                        // tone-map-skip 标记。
+                        alpha: wgpu::BlendComponent {
+                            src_factor: wgpu::BlendFactor::One,
+                            dst_factor: wgpu::BlendFactor::Zero,
+                            operation: wgpu::BlendOperation::Add,
+                        },
+                    }),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: false,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState {
+                count: MSAA_SAMPLES,
+                ..Default::default()
+            },
+            multiview: None,
+            cache: None,
+        });
+
+        let alpha_final_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("asset3d-viewport-alpha-final-pipeline"),
+            layout: Some(&alpha_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: "vs_main",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<Vertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x4, offset: 32, shader_location: 3 },
+                        wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 4 },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: "fs_alpha_final",
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                targets: &[Some(wgpu::ColorTargetState {
                     format,
                     blend: Some(wgpu::BlendState::ALPHA_BLENDING),
                     write_mask: wgpu::ColorWrites::ALL,
@@ -1160,6 +1332,49 @@ impl Gfx {
                     format: DEPTH_FORMAT,
                     depth_write_enabled: true,
                     depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        // 单采样深度预通道：与 4x MSAA 颜色 pass 平行，供后续透射/叠加层使用。
+        let opaque_depth_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("asset3d-viewport-opaque-depth-pipeline"),
+                layout: Some(&transmission_depth_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: "vs_main",
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<Vertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &[
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 0, shader_location: 0 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x3, offset: 12, shader_location: 1 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x2, offset: 24, shader_location: 2 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Uint16x4, offset: 32, shader_location: 3 },
+                            wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: 40, shader_location: 4 },
+                        ],
+                    }],
+                },
+                fragment: None,
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    strip_index_format: None,
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: None,
+                    unclipped_depth: false,
+                    polygon_mode: wgpu::PolygonMode::Fill,
+                    conservative: false,
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::Less,
                     stencil: wgpu::StencilState::default(),
                     bias: wgpu::DepthBiasState::default(),
                 }),
@@ -1586,15 +1801,29 @@ impl Gfx {
             flat_normal_view,
             black_view,
             sampler,
+            ibl_diffuse: ibl.diffuse,
+            ibl_diffuse_view: ibl.diffuse_view,
+            ibl_specular: ibl.specular,
+            ibl_specular_view: ibl.specular_view,
+            ibl_brdf: ibl.brdf,
+            ibl_brdf_view: ibl.brdf_view,
+            ibl_sampler: ibl.sampler,
             fallback_bind,
             bone_layout,
             depth: Some(depth),
             scene_color,
             scene_color_view,
             scene_color_bind,
+            msaa_color,
+            msaa_color_view,
+            msaa_depth,
+            msaa_depth_view,
+            opaque_depth_pipeline,
             scene_sampler,
             transmission_pipeline,
             alpha_pipeline,
+            alpha_final_pipeline,
+            tonemap_pipeline,
             transmission_depth_pipeline,
             peel_pipeline,
             peel_depth_layout,
@@ -1867,6 +2096,22 @@ impl Gfx {
                             wgpu::BindGroupEntry {
                                 binding: 10,
                                 resource: wgpu::BindingResource::TextureView(transmission_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 11,
+                                resource: wgpu::BindingResource::TextureView(&self.ibl_diffuse_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 12,
+                                resource: wgpu::BindingResource::TextureView(&self.ibl_specular_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 13,
+                                resource: wgpu::BindingResource::TextureView(&self.ibl_brdf_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 14,
+                                resource: wgpu::BindingResource::Sampler(&self.ibl_sampler),
                             },
                         ],
                     }));
@@ -2236,6 +2481,12 @@ impl Gfx {
             &self.scene_color_view,
             &self.scene_sampler,
         );
+        let (msaa_color, msaa_color_view, msaa_depth, msaa_depth_view) =
+            create_msaa_targets(&self.device, &self.config);
+        self.msaa_color = msaa_color;
+        self.msaa_color_view = msaa_color_view;
+        self.msaa_depth = msaa_depth;
+        self.msaa_depth_view = msaa_depth_view;
 
         let (integrated, integrated_view) =
             create_scatter_target(&self.device, &self.config, "asset3d-viewport-scatter-integrated");
@@ -2442,22 +2693,20 @@ impl Gfx {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("asset3d-viewport-opaque-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &self.scene_color_view,
-                    resolve_target: None,
+                    view: &self.msaa_color_view,
+                    resolve_target: Some(&self.scene_color_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(clear_scene),
                         store: wgpu::StoreOp::Store,
                     },
                 })],
-                depth_stencil_attachment: self.depth.as_ref().map(|depth| {
-                    wgpu::RenderPassDepthStencilAttachment {
-                        view: depth,
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.msaa_depth_view,
                         depth_ops: Some(wgpu::Operations {
                             load: wgpu::LoadOp::Clear(1.0),
                             store: wgpu::StoreOp::Store,
                         }),
                         stencil_ops: None,
-                    }
                 }),
                 timestamp_writes: None,
                 occlusion_query_set: None,
@@ -2535,6 +2784,52 @@ impl Gfx {
             }
             // 时间轴与骨骼线框不在这一遍画：它们属于“屏幕叠加”，要压在不透明
             // 场景之上而不是被折射进 scene_color。
+        }
+        // 单采样深度预通道：4x MSAA 颜色不能直接复制深度，后面透射/叠加层
+        // 需要一张单采样深度，这里用不透明几何再写一次（不画颜色，成本可控）。
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("asset3d-viewport-opaque-depth-pass"),
+                color_attachments: &[],
+                depth_stencil_attachment: self.depth.as_ref().map(|depth| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view: depth,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Store,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if let Some(scene) = &self.scene {
+                pass.set_pipeline(&self.opaque_depth_pipeline);
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_bind_group(2, &scene.bones, &[]);
+                pass.set_vertex_buffer(0, scene.vertices.slice(..));
+                pass.set_index_buffer(scene.indices.slice(..), wgpu::IndexFormat::Uint32);
+                for part in &scene.parts {
+                    if part.transmission
+                        || part.alpha_blend
+                        || self.hidden_meshes.contains(&part.mesh)
+                        || !scene
+                            .node_visible
+                            .get(part.node as usize)
+                            .copied()
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    pass.set_bind_group(1, part.bind.as_ref(), &[]);
+                    pass.draw_indexed(
+                        part.index_start..part.index_start + part.index_count,
+                        0,
+                        0..1,
+                    );
+                }
+            }
         }
         // 透射/散射材质的深度预通道：只写深度，不写颜色。头骨的背面与内腔很多，
         // 不先定深度会在颜色阶段全部叠加，出现黑色描边。
@@ -2727,7 +3022,7 @@ impl Gfx {
                 timestamp_writes: None,
                 occlusion_query_set: None,
             });
-            pass.set_pipeline(&self.ui.pipeline);
+            pass.set_pipeline(&self.tonemap_pipeline);
             pass.set_bind_group(0, &self.scene_color_bind, &[]);
             pass.draw(0..6, 0..1);
         }
@@ -2793,7 +3088,7 @@ impl Gfx {
             if let Some(scene) = &self.scene {
                 let has_alpha = scene.parts.iter().any(|part| part.alpha_blend);
                 if has_alpha {
-                    pass.set_pipeline(&self.alpha_pipeline);
+                    pass.set_pipeline(&self.alpha_final_pipeline);
                     pass.set_bind_group(0, &self.bind_group, &[]);
                     pass.set_bind_group(2, &scene.bones, &[]);
                     pass.set_vertex_buffer(0, scene.vertices.slice(..));
@@ -3019,10 +3314,12 @@ fn upload_texture(
         height,
         depth_or_array_layers: 1,
     };
+    let levels = mip_chain(&image.rgba, width, height);
+    let mip_level_count = levels.len() as u32;
     let texture = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("asset3d-viewport-texture"),
         size,
-        mip_level_count: 1,
+        mip_level_count,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: if srgb {
@@ -3033,19 +3330,78 @@ fn upload_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    // 不做 mipmap：没有多级渐远，远处贴图会有摩尔纹，但生成 mip 链要多一个
-    // 计算管线 + 一次全链复制，对「看一眼资产」这个目标不划算。
-    queue.write_texture(
-        texture.as_image_copy(),
-        &image.rgba,
-        wgpu::ImageDataLayout {
-            offset: 0,
-            bytes_per_row: Some(width * 4),
-            rows_per_image: Some(height),
-        },
-        size,
-    );
+    // 逐级上传 2x2 box 下采样；远端纹理和缩略预览不再出现摩尔纹。
+    let mut level_width = width;
+    let mut level_height = height;
+    for (level, pixels) in levels.iter().enumerate() {
+        queue.write_texture(
+            wgpu::ImageCopyTexture {
+                texture: &texture,
+                mip_level: level as u32,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            pixels,
+            wgpu::ImageDataLayout {
+                offset: 0,
+                bytes_per_row: Some(level_width * 4),
+                rows_per_image: Some(level_height),
+            },
+            wgpu::Extent3d {
+                width: level_width,
+                height: level_height,
+                depth_or_array_layers: 1,
+            },
+        );
+        level_width = (level_width / 2).max(1);
+        level_height = (level_height / 2).max(1);
+    }
     texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// 生成从 1×1 到原始尺寸的完整 mip 链，第 0 级就是原图。
+fn mip_chain(rgba: &[u8], width: u32, height: u32) -> Vec<Vec<u8>> {
+    let expected = width as usize * height as usize * 4;
+    if rgba.len() < expected || width == 0 || height == 0 {
+        return vec![vec![0; expected.max(4)]];
+    }
+    let mut levels = Vec::new();
+    let mut current = rgba[..expected].to_vec();
+    let mut current_width = width;
+    let mut current_height = height;
+    loop {
+        levels.push(std::mem::take(&mut current));
+        if current_width == 1 && current_height == 1 {
+            break;
+        }
+        let next_width = (current_width / 2).max(1);
+        let next_height = (current_height / 2).max(1);
+        let previous = levels.last().expect("mip 链非空");
+        let mut next = vec![0u8; next_width as usize * next_height as usize * 4];
+        for y in 0..next_height {
+            for x in 0..next_width {
+                let x0 = (x * 2).min(current_width - 1);
+                let x1 = (x * 2 + 1).min(current_width - 1);
+                let y0 = (y * 2).min(current_height - 1);
+                let y1 = (y * 2 + 1).min(current_height - 1);
+                let mut sum = [0u32; 4];
+                for (yy, xx) in [(y0, x0), (y0, x1), (y1, x0), (y1, x1)] {
+                    let offset = ((yy * current_width + xx) * 4) as usize;
+                    for channel in 0..4 {
+                        sum[channel] += previous[offset + channel] as u32;
+                    }
+                }
+                let dst = ((y * next_width + x) * 4) as usize;
+                for channel in 0..4 {
+                    next[dst + channel] = ((sum[channel] + 2) / 4) as u8;
+                }
+            }
+        }
+        current = next;
+        current_width = next_width;
+        current_height = next_height;
+    }
+    levels
 }
 
 /// 1×1 纯色纹理：缺贴图的槽位也绑一张，着色器的采样路径就恒定不用分支。
@@ -3370,7 +3726,7 @@ fn create_scene_color(
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: config.format,
+        format: SCENE_FORMAT,
         usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
         view_formats: &[],
     });
@@ -3417,6 +3773,41 @@ fn create_depth(device: &wgpu::Device, config: &wgpu::SurfaceConfiguration) -> w
         view_formats: &[],
     });
     texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// 4x MSAA 颜色 + 深度。颜色 resolve 到单采样 HDR scene_color。
+fn create_msaa_targets(
+    device: &wgpu::Device,
+    config: &wgpu::SurfaceConfiguration,
+) -> (wgpu::Texture, wgpu::TextureView, wgpu::Texture, wgpu::TextureView) {
+    let size = wgpu::Extent3d {
+        width: config.width.max(1),
+        height: config.height.max(1),
+        depth_or_array_layers: 1,
+    };
+    let color = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("asset3d-viewport-msaa-color"),
+        size,
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: SCENE_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let depth = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("asset3d-viewport-msaa-depth"),
+        size,
+        mip_level_count: 1,
+        sample_count: MSAA_SAMPLES,
+        dimension: wgpu::TextureDimension::D2,
+        format: DEPTH_FORMAT,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let color_view = color.create_view(&wgpu::TextureViewDescriptor::default());
+    let depth_view = depth.create_view(&wgpu::TextureViewDescriptor::default());
+    (color, color_view, depth, depth_view)
 }
 
 /// 相机与投影的默认值：没有资产时也有一台「看着原点」的相机，避免 render 里
