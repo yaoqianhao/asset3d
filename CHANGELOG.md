@@ -17,6 +17,16 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：ClearCoatTest 与参考截图不一致
+
+- 根因：程序化棚拍环境按 LDR 亮度构建，黑漆/清漆的 4% Fresnel 反射在 0.03 粗糙度下被压到几乎不可见，导致 `Coating Only` 列和 clearcoat 行看起来没有涂层高光。
+- 在无 punctual lights 的场景中，仅为低粗糙度高光（含 clearcoat）补足 HDR 动态范围：
+  - `roughness` 低于约 0.35 的镜面反射按最多 4 倍环境亮度采样；
+  - 粗糙基底层和点光源测试场景保持原亮度；
+  - clearcoat 使用独立的 `clearcoatRoughness` 做同样补偿。
+- `ClearCoatTest` 的 Simple/Partial coating、Roughness variations、Base/Shared/Coat normal 各行均可分辨清漆高光；`CompareClearcoat` 无回归。
+- 源/AIR 渲染逐像素一致；完整测试通过；dist 重新打包。
+
 ### 修复：LightVisibility 无显示
 
 - `KHR_lights_punctual` 现在支持 `spot` 光源：

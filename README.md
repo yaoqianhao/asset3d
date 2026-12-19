@@ -293,6 +293,8 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 ![CompareClearcoat](docs/images/compare-clearcoat.png)
 
+![ClearCoatTest](docs/images/clear-coat-test.png)
+
 ![CompareIridescence](docs/images/compare-iridescence.png)
 
 ![CompareAnisotropy](docs/images/compare-anisotropy.png)
@@ -456,7 +458,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 | `KHR_lights_punctual` | `lights` | point/spot 的颜色、intensity、range、spot 内外锥角和节点世界位置/方向；最多 8 个；点光源 1/d² + range 窗函数；spot 追加锥衰减；按 `KHR_node_visibility` 动态过滤，支持 `KHR_animation_pointer` 可见性动画 |
 | `KHR_materials_unlit` | `material_extensions.unlit` | 直接输出 baseColor，跳过光照与色调映射 |
 | `KHR_materials_specular` / `KHR_materials_sheen` | `material_extensions` | 有色/HDR `specularColorFactor` 进入介电 F0；sheen 颜色/粗糙度作为掠射角丝光项（SpecularSilkPouf 红色丝光） |
-| `KHR_materials_clearcoat` | `material_extensions` | factor / roughness / normal 纹理 + clearcoat 介电高光；direct 与 IBL 均按 factor × Fresnel 覆盖底层 |
+| `KHR_materials_clearcoat` | `material_extensions` | factor / roughness / normal 纹理 + clearcoat 介电高光；direct 与 IBL 均按 factor × Fresnel 覆盖底层；无 punctual light 时低粗糙度高光做 HDR 环境亮度补足 |
 | `KHR_materials_iridescence` | `material_extensions` | Belcour 薄膜干涉；factor / thickness 纹理、Ior、thickness min/max；替换 direct/IBL 高光 Fresnel |
 | `KHR_materials_anisotropy` | `material_extensions` | strength / rotation / anisotropyTexture；各向异性 GGX direct + bent-normal IBL |
 | `KHR_materials_diffuse_transmission` | `material_extensions` | factor / color factor / 两张纹理；正反面 Lambert direct 与 IBL 混合 |

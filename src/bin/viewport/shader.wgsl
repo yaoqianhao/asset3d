@@ -770,14 +770,23 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ibl_fresnel = mix(ibl_base, ibl_irid, irid_factor);
     // 点光源测试场景保持暗背景；普通资产使用完整环境。
     let env_gain = mix(1.0, 0.25, step(0.5, u.point_count.x));
-    let specular_ibl = specular_env * ibl_fresnel * env_gain;
+    // 程序化棚拍环境只有 LDR 亮度。参考截图里的黑漆/清漆靠高光反射辨认，
+    // 对低粗糙度高光补足 HDR 动态范围；粗糙漫反射基底层不受影响。
+    let hdr_spec_boost = select(1.0, 4.0, u.point_count.x < 0.5);
+    let specular_env_gain = env_gain
+        * (1.0 + (hdr_spec_boost - 1.0) * (1.0 - smoothstep(0.04, 0.35, roughness)));
+    let specular_ibl = specular_env * ibl_fresnel * specular_env_gain;
     let clearcoat_reflect = reflect(-v, clearcoat_normal);
+    let clearcoat_env_gain = env_gain
+        * (1.0
+            + (hdr_spec_boost - 1.0)
+                * (1.0 - smoothstep(0.04, 0.35, clearcoat_roughness)));
     let clearcoat_ibl = textureSampleLevel(
         specular_env_tex,
         ibl_sampler,
         clearcoat_reflect,
         clearcoat_roughness * 4.0,
-    ).rgb * env_gain;
+    ).rgb * clearcoat_env_gain;
     // KHR_materials_sheen：掠射角丝光，按 sheenRoughness 做简单像素近似。
     let sheen_lobe = pow(1.0 - ndv, 3.0) * m.sheen.rgb * (1.0 - m.sheen.w * 0.7) * 0.5;
     let diffuse_ibl = diffuse_env * (1.0 - metallic) * occlusion * env_gain;
