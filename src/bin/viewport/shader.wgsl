@@ -481,7 +481,9 @@ fn scatter_source_color(in: VsOut) -> vec3<f32> {
 
     let scatter_strength = clamp(m.volume2.x, 0.0, 1.0);
     let scatter_color = max(m.scatter_color.rgb, vec3<f32>(0.0));
-    var base = mix(albedo, scatter_color, scatter_strength);
+    // multiscatterColorFactor 是多重散射的染色，不是替换 baseColor；
+    // 直接 mix(albedo, scatter_color) 会把带贴图的海葵冲成白色。
+    let base = albedo * mix(vec3<f32>(1.0), scatter_color, scatter_strength);
 
     var thickness = 0.0;
     if (m.flags2.w > 0.5) {
@@ -558,7 +560,34 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let back = pow(clamp(dot(-n, l), 0.0, 1.0), 1.5);
     let anisotropy = clamp(m.volume2.y, -0.99, 0.99);
     let back_weight = 0.5 + 0.5 * anisotropy;
-    let scattered = diffuse.rgb * (0.22 + 1.65 * wrap + 0.45 * back * back_weight) * light_gain;
+    var scattered = diffuse.rgb * (0.22 + 1.65 * wrap + 0.45 * back * back_weight) * light_gain;
+    // 少量环境散射，避免背光侧只剩灰色 Fresnel。
+    scattered += diffuse.rgb * mix(0.35, 0.08, step(0.5, u.point_count.x));
+
+    // 资产自带点光源同样要驱动散射；ScatterAnemone 的鱼灯在主光关闭时
+    // 是唯一光源，漏掉它会让海葵只剩一圈灰色 Fresnel。
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        if (f32(i) >= u.point_count.x) {
+            break;
+        }
+        let pr = u.point_lights[i].position_range;
+        let to_light = pr.xyz - in.world;
+        let dist2 = max(dot(to_light, to_light), 1e-4);
+        let dist = sqrt(dist2);
+        let point_dir = to_light / dist;
+        let point_ndl = dot(n, point_dir);
+        let point_wrap = clamp((point_ndl + 0.15) / 1.15, 0.0, 1.0);
+        let point_back = pow(clamp(dot(-n, point_dir), 0.0, 1.0), 1.5);
+        var attenuation = 1.0 / dist2;
+        if (pr.w > 0.0) {
+            let ratio = clamp(dist / pr.w, 0.0, 1.0);
+            let window = max(1.0 - pow(ratio, 4.0), 0.0);
+            attenuation *= window * window;
+        }
+        scattered += diffuse.rgb * u.point_lights[i].color_intensity.rgb
+            * attenuation
+            * (0.22 + 1.65 * point_wrap + 0.45 * point_back * back_weight);
+    }
 
     // 相干透射：背景/环境透过散射体，带 IOR 偏移和吸收。
     let ior = clamp(m.volume.z, 1.0, 2.5);

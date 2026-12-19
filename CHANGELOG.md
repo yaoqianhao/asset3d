@@ -17,6 +17,13 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：ScatterAnemone 预览无颜色
+
+- `scatter_source_color` 用 `mix(albedo, multiscatterColorFactor, strength)` 直接覆盖了 baseColor；该资产 `scatterStrength=1`、颜色为白色，海葵贴图被冲成白色。改为用 `multiscatterColorFactor` 对 albedo 染色，保留 baseColor 贴图。
+- 散射合成只认主方向光；点光源资产默认关闭主光后，海葵只剩灰色 Fresnel。散射合成现在也累加点光源（1/d² + range 窗函数）并保留少量环境散射。
+- 散射体资产使用暗背景，与 Sample Viewer 的散射展示一致。
+- 源/AIR 截图逐像素一致；dist 重新打包。
+
 ### 新增：KHR_lights_punctual 点光源与 KHR_materials_unlit
 
 - 导入/保留 `KHR_lights_punctual` point light：颜色、intensity、range，按节点世界矩阵定位到 AIR `lights`；场景支持最多 8 个点光源。

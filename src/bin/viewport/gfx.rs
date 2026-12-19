@@ -2368,11 +2368,13 @@ impl Gfx {
         if !self.configured {
             return Ok(());
         }
-        let clear_scene = if self
-            .scene
-            .as_ref()
-            .is_some_and(|scene| scene.parts.iter().any(|part| part.transmission))
-        {
+        let clear_scene = if self.scene.as_ref().is_some_and(|scene| {
+            scene
+                .parts
+                .iter()
+                .any(|part| part.transmission && !part.scatter)
+        }) {
+            // 纯透射资产用亮底，玻璃才看得出形状；散射体按参考截图用暗底。
             CLEAR_TRANSMISSION
         } else {
             CLEAR
