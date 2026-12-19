@@ -17,6 +17,15 @@ AIGC:
 
 ## [Unreleased]
 
+### 材质扩展：anisotropy / diffuse transmission / retroreflection / emissive strength
+
+- `KHR_materials_anisotropy`：strength、rotation、anisotropyTexture（R/G/B 方向与强度）；direct 走各向异性 GGX，IBL 用 bent normal 预过滤采样。
+- `KHR_materials_diffuse_transmission`：factor、colorFactor、factor 纹理（A）与 color 纹理（RGB）；正反面 Lambert 混合，direct/IBL 均支持背光透射。
+- `KHR_materials_retroreflection`：factor 与 retroreflectionTexture（R）；用反射后的观察方向 `reflect(-v, n)` 重算 direct/IBL 高光并按 factor 混合。
+- `KHR_materials_emissive_strength`：`emissiveStrength` 进入 emissive 倍率；未声明该扩展时保留原有 2 倍预览补偿。
+- 材质 bind group 再增加 4 个纹理槽，采样上限放宽到 24。
+- `CompareAnisotropy`、`DiffuseTransmissionTest`、`TrafficCone`、`CompareEmissiveStrength` 验证通过；diffuse transmission/AIR 逐像素一致；完整测试通过。
+
 ### 材质扩展：KHR_materials_clearcoat 与 KHR_materials_iridescence
 
 - clearcoat：

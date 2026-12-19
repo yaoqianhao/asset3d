@@ -136,6 +136,21 @@ pub struct Material {
     pub iridescence_thickness_max: f32,
     pub iridescence_texture: Option<Arc<TexImage>>,
     pub iridescence_thickness_texture: Option<Arc<TexImage>>,
+    /// `KHR_materials_anisotropy`。
+    pub anisotropy_strength: f32,
+    pub anisotropy_rotation: f32,
+    pub anisotropy_texture: Option<Arc<TexImage>>,
+    /// `KHR_materials_diffuse_transmission`。
+    pub diffuse_transmission_factor: f32,
+    pub diffuse_transmission_color: [f32; 3],
+    pub diffuse_transmission_texture: Option<Arc<TexImage>>,
+    pub diffuse_transmission_color_texture: Option<Arc<TexImage>>,
+    /// `KHR_materials_retroreflection`。
+    pub retroreflection_factor: f32,
+    pub retroreflection_texture: Option<Arc<TexImage>>,
+    /// `KHR_materials_emissive_strength`。
+    pub emissive_strength: f32,
+    pub has_emissive_strength: bool,
     /// 每个贴图槽位的 `KHR_texture_transform`；animatable。
     pub uv: [UvTransform; UV_SLOT_COUNT],
 }
@@ -257,6 +272,10 @@ impl Material {
             && self.clearcoat_normal.is_none()
             && self.iridescence_texture.is_none()
             && self.iridescence_thickness_texture.is_none()
+            && self.anisotropy_texture.is_none()
+            && self.diffuse_transmission_texture.is_none()
+            && self.diffuse_transmission_color_texture.is_none()
+            && self.retroreflection_texture.is_none()
             && self.transmission <= 0.01
             && !self.alpha_blend
             && !self.alpha_mask
@@ -311,6 +330,17 @@ impl Material {
             iridescence_thickness_max: 400.0,
             iridescence_texture: None,
             iridescence_thickness_texture: None,
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
+            anisotropy_texture: None,
+            diffuse_transmission_factor: 0.0,
+            diffuse_transmission_color: [1.0, 1.0, 1.0],
+            diffuse_transmission_texture: None,
+            diffuse_transmission_color_texture: None,
+            retroreflection_factor: 0.0,
+            retroreflection_texture: None,
+            emissive_strength: 1.0,
+            has_emissive_strength: false,
             uv: [UvTransform::default(); UV_SLOT_COUNT],
         }
     }
@@ -1726,6 +1756,14 @@ fn material_of(
     let iridescence_texture = load(extension.and_then(|extension| extension.iridescence_texture));
     let iridescence_thickness_texture =
         load(extension.and_then(|extension| extension.iridescence_thickness_texture));
+    let anisotropy_texture = load(extension.and_then(|extension| extension.anisotropy_texture));
+    let diffuse_transmission_texture =
+        load(extension.and_then(|extension| extension.diffuse_transmission_texture));
+    let diffuse_transmission_color_texture = load(
+        extension.and_then(|extension| extension.diffuse_transmission_color_texture),
+    );
+    let retroreflection_texture =
+        load(extension.and_then(|extension| extension.retroreflection_texture));
 
     // 强度与系数一律收口到合法区间：坏数据不该让整块面变黑或爆白。
     let scale = |value: f32| {
@@ -1851,6 +1889,31 @@ fn material_of(
             .unwrap_or(400.0),
         iridescence_texture,
         iridescence_thickness_texture,
+        anisotropy_strength: extension
+            .map(|extension| extension.anisotropy_strength.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        anisotropy_rotation: extension
+            .map(|extension| extension.anisotropy_rotation)
+            .unwrap_or(0.0),
+        anisotropy_texture,
+        diffuse_transmission_factor: extension
+            .map(|extension| extension.diffuse_transmission_factor.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        diffuse_transmission_color: extension
+            .map(|extension| extension.diffuse_transmission_color_factor)
+            .unwrap_or([1.0, 1.0, 1.0]),
+        diffuse_transmission_texture,
+        diffuse_transmission_color_texture,
+        retroreflection_factor: extension
+            .map(|extension| extension.retroreflection_factor.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        retroreflection_texture,
+        emissive_strength: extension
+            .map(|extension| extension.emissive_strength.max(0.0))
+            .unwrap_or(1.0),
+        has_emissive_strength: extension
+            .map(|extension| extension.has_emissive_strength)
+            .unwrap_or(false),
         uv,
     }
 }

@@ -284,6 +284,10 @@ pub mod slot {
     pub const CLEARCOAT_NORMAL: &str = "clearcoatNormalTexture";
     pub const IRIDESCENCE: &str = "iridescenceTexture";
     pub const IRIDESCENCE_THICKNESS: &str = "iridescenceThicknessTexture";
+    pub const ANISOTROPY: &str = "anisotropyTexture";
+    pub const DIFFUSE_TRANSMISSION: &str = "diffuseTransmissionTexture";
+    pub const DIFFUSE_TRANSMISSION_COLOR: &str = "diffuseTransmissionColorTexture";
+    pub const RETROREFLECTION: &str = "retroreflectionTexture";
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -519,6 +523,34 @@ pub struct AirMaterialExtension {
     /// `iridescenceThicknessTexture`（G 通道）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub iridescence_thickness_texture: Option<u32>,
+    /// `KHR_materials_anisotropy`。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anisotropy_strength: f32,
+    /// 弧度。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub anisotropy_rotation: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropy_texture: Option<u32>,
+    /// `KHR_materials_diffuse_transmission`。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub diffuse_transmission_factor: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffuse_transmission_texture: Option<u32>,
+    #[serde(default = "default_white_rgb", skip_serializing_if = "is_white_rgb")]
+    pub diffuse_transmission_color_factor: [f32; 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diffuse_transmission_color_texture: Option<u32>,
+    /// `KHR_materials_retroreflection`。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub retroreflection_factor: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retroreflection_texture: Option<u32>,
+    /// `KHR_materials_emissive_strength.emissiveStrength`。
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub emissive_strength: f32,
+    /// 扩展是否显式出现（用于保留旧的 2 倍自发光补偿）。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_emissive_strength: bool,
 }
 
 fn default_one_f32() -> f32 {

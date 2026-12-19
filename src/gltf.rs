@@ -416,6 +416,63 @@ pub fn import(
             iridescence.and_then(|ext| ext.get("iridescenceThicknessTexture")),
             &texture_of_image,
         );
+        let anisotropy = extensions.and_then(|ext| ext.get("KHR_materials_anisotropy"));
+        let anisotropy_strength = anisotropy
+            .and_then(|ext| ext.get("anisotropyStrength"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let anisotropy_rotation = anisotropy
+            .and_then(|ext| ext.get("anisotropyRotation"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+        let anisotropy_texture = resolve_texture(
+            &g,
+            anisotropy.and_then(|ext| ext.get("anisotropyTexture")),
+            &texture_of_image,
+        );
+        let diffuse_transmission =
+            extensions.and_then(|ext| ext.get("KHR_materials_diffuse_transmission"));
+        let diffuse_transmission_factor = diffuse_transmission
+            .and_then(|ext| ext.get("diffuseTransmissionFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let diffuse_transmission_texture = resolve_texture(
+            &g,
+            diffuse_transmission.and_then(|ext| ext.get("diffuseTransmissionTexture")),
+            &texture_of_image,
+        );
+        let diffuse_transmission_color_factor = read_fixed(
+            diffuse_transmission.and_then(|ext| ext.get("diffuseTransmissionColorFactor")),
+            3,
+            1.0,
+        );
+        let diffuse_transmission_color_texture = resolve_texture(
+            &g,
+            diffuse_transmission.and_then(|ext| ext.get("diffuseTransmissionColorTexture")),
+            &texture_of_image,
+        );
+        let retroreflection =
+            extensions.and_then(|ext| ext.get("KHR_materials_retroreflection"));
+        let retroreflection_factor = retroreflection
+            .and_then(|ext| ext.get("retroreflectionFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let retroreflection_texture = resolve_texture(
+            &g,
+            retroreflection.and_then(|ext| ext.get("retroreflectionTexture")),
+            &texture_of_image,
+        );
+        let emissive_strength_ext =
+            extensions.and_then(|ext| ext.get("KHR_materials_emissive_strength"));
+        let has_emissive_strength = emissive_strength_ext.is_some();
+        let emissive_strength = emissive_strength_ext
+            .and_then(|ext| ext.get("emissiveStrength"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .max(0.0) as f32;
         if scatter > 0.0 {
             scatter_materials += 1;
         }
@@ -426,6 +483,12 @@ pub fn import(
             .is_some_and(|ext| ext.get("KHR_materials_clearcoat").is_some());
         let has_iridescence = extensions
             .is_some_and(|ext| ext.get("KHR_materials_iridescence").is_some());
+        let has_anisotropy = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_anisotropy").is_some());
+        let has_diffuse_transmission = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_diffuse_transmission").is_some());
+        let has_retroreflection = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_retroreflection").is_some());
         if transmission > 0.0
             || thickness > 0.0
             || thickness_texture.is_some()
@@ -437,6 +500,10 @@ pub fn import(
             || has_sheen
             || has_clearcoat
             || has_iridescence
+            || has_anisotropy
+            || has_diffuse_transmission
+            || has_retroreflection
+            || has_emissive_strength
         {
             doc.material_extensions.push(crate::air::AirMaterialExtension {
                 material: material_index as u32,
@@ -471,6 +538,17 @@ pub fn import(
                 iridescence_thickness_min,
                 iridescence_thickness_max,
                 iridescence_thickness_texture,
+                anisotropy_strength,
+                anisotropy_rotation,
+                anisotropy_texture,
+                diffuse_transmission_factor,
+                diffuse_transmission_texture,
+                diffuse_transmission_color_factor,
+                diffuse_transmission_color_texture,
+                retroreflection_factor,
+                retroreflection_texture,
+                emissive_strength,
+                has_emissive_strength,
             });
         }
     }

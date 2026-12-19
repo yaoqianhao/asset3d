@@ -157,6 +157,15 @@ struct MaterialUniform {
     flags3: [f32; 4],
     /// x = iridescenceThicknessTexture。
     flags4: [f32; 4],
+    /// x = anisotropy strength，y = cos(rotation)，z = sin(rotation)。
+    anisotropy: [f32; 4],
+    /// x = diffuseTransmissionFactor，yzw = diffuseTransmissionColorFactor。
+    diffuse_transmission: [f32; 4],
+    /// x = retroreflectionFactor。
+    retroreflection: [f32; 4],
+    /// x = anisotropyTexture，y = diffuseTransmissionTexture，
+    /// z = diffuseTransmissionColorTexture，w = retroreflectionTexture。
+    flags5: [f32; 4],
     /// x = alphaMask 开关，y = alphaCutoff。
     alpha: [f32; 4],
     /// 每个贴图槽位 2 个 vec4：`[offset.xy, 0, 0]` 与 `[scale.xy, rotation, 0]`。
@@ -412,7 +421,7 @@ impl Gfx {
                 required_features: wgpu::Features::empty(),
                 // 默认 limits 就够：顶点缓冲按 MB 级算，远没到上限。
                 required_limits: wgpu::Limits {
-                    max_sampled_textures_per_shader_stage: 20,
+                    max_sampled_textures_per_shader_stage: 24,
                     ..wgpu::Limits::default()
                 },
                 memory_hints: wgpu::MemoryHints::default(),
@@ -551,6 +560,10 @@ impl Gfx {
                 texture_entry(17),
                 texture_entry(18),
                 texture_entry(19),
+                texture_entry(20),
+                texture_entry(21),
+                texture_entry(22),
+                texture_entry(23),
             ],
         });
 
@@ -584,7 +597,7 @@ impl Gfx {
                 contents: bytemuck::bytes_of(&MaterialUniform {
                     // 与第一刀的冷灰蓝一致：没有材质的资产看起来不该和上一版有差别。
                     base_color: [0.62, 0.68, 0.78, 1.0],
-                    emissive: [0.0, 0.0, 0.0, 0.0],
+                    emissive: [0.0, 0.0, 0.0, 1.0],
                     params: [0.0, 0.85, 1.0, 1.0],
                     flags: [0.0; 4],
                     flags2: [0.0; 4],
@@ -598,6 +611,10 @@ impl Gfx {
                     iridescence: [0.0, 1.3, 100.0, 400.0],
                     flags3: [0.0; 4],
                     flags4: [0.0; 4],
+                    anisotropy: [0.0, 1.0, 0.0, 0.0],
+                    diffuse_transmission: [0.0, 1.0, 1.0, 1.0],
+                    retroreflection: [0.0; 4],
+                    flags5: [0.0; 4],
                     alpha: [0.0, 0.5, 0.0, 0.0],
                     uv: uv_uniform(&[UvTransform::default(); UV_SLOT_COUNT]),
                 }),
@@ -685,6 +702,22 @@ impl Gfx {
                     },
                     wgpu::BindGroupEntry {
                         binding: 19,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 20,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 21,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 22,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 23,
                         resource: wgpu::BindingResource::TextureView(&white_view),
                     },
                 ],
@@ -1984,7 +2017,7 @@ impl Gfx {
                             material.emissive[0],
                             material.emissive[1],
                             material.emissive[2],
-                            0.0,
+                            material.emissive_strength,
                         ],
                         params: [
                             material.metallic,
@@ -2058,7 +2091,36 @@ impl Gfx {
                             flag(material.clearcoat_normal.is_some()),
                             flag(material.iridescence_texture.is_some()),
                         ],
-                        flags4: [flag(material.iridescence_thickness_texture.is_some()), 0.0, 0.0, 0.0],
+                        flags4: [
+                            flag(material.iridescence_thickness_texture.is_some()),
+                            flag(material.has_emissive_strength),
+                            0.0,
+                            0.0,
+                        ],
+                        anisotropy: [
+                            material.anisotropy_strength,
+                            material.anisotropy_rotation.cos(),
+                            material.anisotropy_rotation.sin(),
+                            0.0,
+                        ],
+                        diffuse_transmission: [
+                            material.diffuse_transmission_factor,
+                            material.diffuse_transmission_color[0],
+                            material.diffuse_transmission_color[1],
+                            material.diffuse_transmission_color[2],
+                        ],
+                        retroreflection: [
+                            material.retroreflection_factor,
+                            0.0,
+                            0.0,
+                            0.0,
+                        ],
+                        flags5: [
+                            flag(material.anisotropy_texture.is_some()),
+                            flag(material.diffuse_transmission_texture.is_some()),
+                            flag(material.diffuse_transmission_color_texture.is_some()),
+                            flag(material.retroreflection_texture.is_some()),
+                        ],
                         alpha: [
                             if material.alpha_mask { 1.0 } else { 0.0 },
                             material.alpha_cutoff,
@@ -2099,6 +2161,12 @@ impl Gfx {
                     let iridescence = upload(&material.iridescence_texture, false);
                     let iridescence_thickness =
                         upload(&material.iridescence_thickness_texture, false);
+                    let anisotropy = upload(&material.anisotropy_texture, false);
+                    let diffuse_transmission =
+                        upload(&material.diffuse_transmission_texture, false);
+                    let diffuse_transmission_color =
+                        upload(&material.diffuse_transmission_color_texture, true);
+                    let retroreflection = upload(&material.retroreflection_texture, false);
                     // 没贴图就绑兜底：白 × 系数 = 只用系数，平法线 = 不扰动法线，
                     // 黑 = 没有自发光。
                     let base_view = base.as_ref().unwrap_or(&self.white_view);
@@ -2118,6 +2186,13 @@ impl Gfx {
                     let iridescence_view = iridescence.as_ref().unwrap_or(&self.white_view);
                     let iridescence_thickness_view =
                         iridescence_thickness.as_ref().unwrap_or(&self.white_view);
+                    let anisotropy_view = anisotropy.as_ref().unwrap_or(&self.white_view);
+                    let diffuse_transmission_view =
+                        diffuse_transmission.as_ref().unwrap_or(&self.white_view);
+                    let diffuse_transmission_color_view =
+                        diffuse_transmission_color.as_ref().unwrap_or(&self.white_view);
+                    let retroreflection_view =
+                        retroreflection.as_ref().unwrap_or(&self.white_view);
                     let bind = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         // 用材质名做调试标签：抓帧（RenderDoc / PIX）时能直接看出
                         // 哪一段是哪个材质，比 20 个同名 "material-bind" 强。
@@ -2207,6 +2282,22 @@ impl Gfx {
                             wgpu::BindGroupEntry {
                                 binding: 19,
                                 resource: wgpu::BindingResource::TextureView(iridescence_thickness_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 20,
+                                resource: wgpu::BindingResource::TextureView(anisotropy_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 21,
+                                resource: wgpu::BindingResource::TextureView(diffuse_transmission_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 22,
+                                resource: wgpu::BindingResource::TextureView(diffuse_transmission_color_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 23,
+                                resource: wgpu::BindingResource::TextureView(retroreflection_view),
                             },
                         ],
                     }));

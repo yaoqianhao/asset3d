@@ -138,6 +138,37 @@ fn clearcoat_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f
     return d * g / max(4.0 * ndl * ndv, 1e-4);
 }
 
+fn specular_ggx_anisotropic(
+    alpha_roughness: f32,
+    strength: f32,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l: vec3<f32>,
+    h: vec3<f32>,
+    t: vec3<f32>,
+    b: vec3<f32>,
+) -> f32 {
+    let at = mix(alpha_roughness, 1.0, strength * strength);
+    let ab = clamp(alpha_roughness, 0.001, 1.0);
+    let ndl = clamp(dot(n, l), 0.0, 1.0);
+    let ndh = clamp(dot(n, h), 0.001, 1.0);
+    let ndv = max(dot(n, v), 1e-4);
+    let tdh = dot(t, h);
+    let bdh = dot(b, h);
+    let a2 = at * ab;
+    let fvec = vec3<f32>(ab * tdh, at * bdh, a2 * ndh);
+    let w2 = a2 / max(dot(fvec, fvec), 1e-6);
+    let d = a2 * w2 * w2 / PI;
+    let tdv = dot(t, v);
+    let bdv = dot(b, v);
+    let tdl = dot(t, l);
+    let bdl = dot(b, l);
+    let ggxv = ndl * length(vec3<f32>(at * tdv, ab * bdv, ndv));
+    let ggxl = ndv * length(vec3<f32>(at * tdl, ab * bdl, ndl));
+    let vis = 0.5 / max(ggxv + ggxl, 1e-5);
+    return vis * d;
+}
+
 struct PointLight {
     // xyz = 世界坐标，w = range（0 = 无截断）。
     position_range: vec4<f32>,
@@ -189,6 +220,15 @@ struct Material {
     flags3: vec4<f32>,
     // x = iridescenceThicknessTexture.
     flags4: vec4<f32>,
+    // x = anisotropy strength, y = cos(rotation), z = sin(rotation).
+    anisotropy: vec4<f32>,
+    // x = diffuseTransmissionFactor, yzw = diffuseTransmissionColorFactor.
+    diffuse_transmission: vec4<f32>,
+    // x = retroreflectionFactor.
+    retroreflection: vec4<f32>,
+    // x = anisotropyTexture, y = diffuseTransmissionTexture,
+    // z = diffuseTransmissionColorTexture, w = retroreflectionTexture.
+    flags5: vec4<f32>,
     // x = alphaMode MASK，y = alphaCutoff。
     alpha: vec4<f32>,
     // 每个贴图槽位 2 个 vec4：offset（xy）与 scale/rotation（xy=scale, z=rotation）。
@@ -219,6 +259,10 @@ struct Material {
 @group(1) @binding(17) var clearcoat_normal_tex: texture_2d<f32>;
 @group(1) @binding(18) var iridescence_tex: texture_2d<f32>;
 @group(1) @binding(19) var iridescence_thickness_tex: texture_2d<f32>;
+@group(1) @binding(20) var anisotropy_tex: texture_2d<f32>;
+@group(1) @binding(21) var diffuse_transmission_tex: texture_2d<f32>;
+@group(1) @binding(22) var diffuse_transmission_color_tex: texture_2d<f32>;
+@group(1) @binding(23) var retroreflection_tex: texture_2d<f32>;
 // 全体关节矩阵，按顶点里的索引随机访问。运行时长度数组，容量由缓冲大小决定。
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 // 透射 pass 专用：不透明场景的屏幕颜色。
@@ -380,6 +424,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // KHR_materials_anisotropy：R = strength，G = tan 分量，B = bitan 分量。
+    var anisotropy_strength = clamp(m.anisotropy.x, 0.0, 1.0);
+    var anisotropy_direction = vec2<f32>(1.0, 0.0);
+    if (m.flags5.x > 0.5) {
+        let anisotropy_sample = textureSample(anisotropy_tex, samp, in.uv).rgb;
+        anisotropy_direction = anisotropy_sample.xy * 2.0 - vec2<f32>(1.0);
+        anisotropy_strength = clamp(anisotropy_strength * anisotropy_sample.z, 0.0, 1.0);
+    }
+    let rotation = mat2x2<f32>(
+        m.anisotropy.y,
+        m.anisotropy.z,
+        -m.anisotropy.z,
+        m.anisotropy.y,
+    );
+    anisotropy_direction = rotation * anisotropy_direction;
+    let aniso_basis = tangent_basis(in.world, n, in.uv);
+    var anisotropy_t = aniso_basis.t;
+    var anisotropy_b = aniso_basis.b;
+    if (length(anisotropy_direction) > 1e-4) {
+        anisotropy_t = normalize(
+            aniso_basis.t * anisotropy_direction.x
+                + aniso_basis.b * anisotropy_direction.y,
+        );
+        anisotropy_b = normalize(cross(n, anisotropy_t));
+    }
+
     // ---- 基色与 PBR 系数 ----
     var albedo = m.base_color.rgb;
     var base_sample = vec4<f32>(1.0, 1.0, 1.0, 1.0);
@@ -427,7 +497,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 遮蔽强度：0 = 忽略 AO，1 = 全量。
     let occlusion = mix(1.0, clamp(ao, 0.0, 1.0), clamp(m.params.w, 0.0, 1.0));
 
-    var emissive = max(m.emissive.rgb, vec3<f32>(0.0));
+    var emissive = max(m.emissive.rgb, vec3<f32>(0.0))
+        * select(2.0, max(m.emissive.w, 0.0), m.flags4.y > 0.5);
     if (m.flags2.z > 0.5) {
         emissive = emissive * textureSample(emissive_tex, samp, uv_emissive).rgb;
         // 没有 bloom 通道时，把自发光颜色稍微渗进基色，近似“灯罩/煤火把周围
@@ -477,6 +548,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             irid_factor = 0.0;
         }
     }
+    var diffuse_transmission_factor = clamp(m.diffuse_transmission.x, 0.0, 1.0);
+    var diffuse_transmission_color = m.diffuse_transmission.yzw;
+    if (m.flags5.y > 0.5) {
+        diffuse_transmission_factor *= textureSample(
+            diffuse_transmission_tex,
+            samp,
+            in.uv,
+        ).a;
+    }
+    if (m.flags5.z > 0.5) {
+        diffuse_transmission_color *= textureSample(
+            diffuse_transmission_color_tex,
+            samp,
+            in.uv,
+        ).rgb;
+    }
+    diffuse_transmission_factor = clamp(diffuse_transmission_factor, 0.0, 1.0);
+    var retroreflection_factor = clamp(m.retroreflection.x, 0.0, 1.0);
+    if (m.flags5.w > 0.5) {
+        retroreflection_factor *= textureSample(
+            retroreflection_tex,
+            samp,
+            in.uv,
+        ).r;
+    }
+    retroreflection_factor = clamp(retroreflection_factor, 0.0, 1.0);
     let a = roughness * roughness;
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
@@ -488,12 +585,45 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     );
     let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
     let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4)) * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
-    let spec = d * f * g / max(4.0 * ndl * ndv, 1e-4);
+    var spec = d * f * g / max(4.0 * ndl * ndv, 1e-4);
+    if (anisotropy_strength > 0.0) {
+        spec = specular_ggx_anisotropic(
+            a,
+            anisotropy_strength,
+            n,
+            v,
+            l,
+            h,
+            anisotropy_t,
+            anisotropy_b,
+        ) * f;
+    }
 
     // u.light.w = 光源强度；关闭主光源时传 0，只保留环境/自发光。
     let light_color = vec3<f32>(1.0) * u.light.w;
-    let diffuse = albedo * (1.0 - metallic) * (1.0 / PI);
-    let direct_main = (diffuse + spec) * light_color * ndl;
+    let diffuse = albedo * (1.0 - metallic) * (1.0 - diffuse_transmission_factor) * (1.0 / PI);
+    var direct_spec = spec;
+    if (retroreflection_factor > 0.0) {
+        let v_retro = normalize(reflect(-v, n));
+        let h_retro = normalize(l + v_retro);
+        let ndh_retro = max(dot(n, h_retro), 0.0);
+        let vdh_retro = abs(dot(v_retro, h_retro));
+        let denom_retro = ndh_retro * ndh_retro * (a2 - 1.0) + 1.0;
+        let d_retro = a2 / max(PI * denom_retro * denom_retro, 1e-6);
+        let f_retro = f0 + (vec3<f32>(1.0) - f0)
+            * pow(clamp(1.0 - vdh_retro, 0.0, 1.0), 5.0);
+        let g_retro = (ndl / max(ndl * (1.0 - k) + k, 1e-4))
+            * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
+        let spec_retro = d_retro * f_retro * g_retro / max(4.0 * ndl * ndv, 1e-4);
+        direct_spec = mix(spec, spec_retro, retroreflection_factor);
+    }
+    let direct_main = (diffuse + direct_spec) * light_color * ndl;
+    let diffuse_transmission_direct = diffuse_transmission_color
+        * (1.0 - metallic)
+        * (1.0 / PI)
+        * light_color
+        * max(dot(-n, l), 0.0)
+        * diffuse_transmission_factor;
     let clearcoat_ndv = max(dot(clearcoat_normal, v), 1e-4);
     let clearcoat_ior = clamp(m.volume.z, 1.0, 2.5);
     let clearcoat_f0 = pow((clearcoat_ior - 1.0) / (clearcoat_ior + 1.0), 2.0);
@@ -534,17 +664,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 ) * u.point_lights[i].color_intensity.rgb * attenuation * cc_ndl * 4.0;
             }
         }
+        if (diffuse_transmission_factor > 0.0) {
+            let back_ndl = max(dot(-n, lp), 0.0);
+            var attenuation = 1.0 / dist2;
+            if (pr.w > 0.0) {
+                let ratio = clamp(dist / pr.w, 0.0, 1.0);
+                let window = max(1.0 - pow(ratio, 4.0), 0.0);
+                attenuation *= window * window;
+            }
+            point_direct += diffuse_transmission_color
+                * (1.0 - metallic)
+                * (1.0 / PI)
+                * u.point_lights[i].color_intensity.rgb
+                * attenuation
+                * back_ndl
+                * diffuse_transmission_factor
+                * 4.0;
+        }
     }
-    let direct = direct_main + point_direct;
+    let direct = direct_main + point_direct + diffuse_transmission_direct;
     // split-sum IBL：漫反射辐照度 + GGX 预过滤高光 + BRDF LUT。
-    let r = reflect(-v, n);
-    let diffuse_env = textureSample(diffuse_env_tex, ibl_sampler, n).rgb;
-    let specular_env = textureSampleLevel(
+    var r = reflect(-v, n);
+    if (anisotropy_strength > 0.0) {
+        let anisotropic_tangent = cross(anisotropy_b, v);
+        let anisotropic_normal = cross(anisotropic_tangent, anisotropy_b);
+        let bend_factor = 1.0 - anisotropy_strength * (1.0 - roughness);
+        let bent_normal = normalize(
+            mix(
+                anisotropic_normal,
+                n,
+                bend_factor * bend_factor * bend_factor * bend_factor,
+            ),
+        );
+        r = reflect(-v, bent_normal);
+    }
+    let diffuse_env = mix(
+        textureSample(diffuse_env_tex, ibl_sampler, n).rgb * albedo,
+        textureSample(diffuse_env_tex, ibl_sampler, -n).rgb
+            * diffuse_transmission_color,
+        diffuse_transmission_factor,
+    );
+    var specular_env = textureSampleLevel(
         specular_env_tex,
         ibl_sampler,
         r,
         roughness * 4.0,
     ).rgb;
+    if (retroreflection_factor > 0.0) {
+        let v_retro = normalize(reflect(-v, n));
+        let retro_reflection = reflect(-v_retro, n);
+        let retro_env = textureSampleLevel(
+            specular_env_tex,
+            ibl_sampler,
+            retro_reflection,
+            roughness * 4.0,
+        ).rgb;
+        specular_env = mix(specular_env, retro_env, retroreflection_factor);
+    }
     let brdf = textureSample(
         brdf_lut_tex,
         ibl_sampler,
@@ -567,14 +743,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     ).rgb * env_gain;
     // KHR_materials_sheen：掠射角丝光，按 sheenRoughness 做简单像素近似。
     let sheen_lobe = pow(1.0 - ndv, 3.0) * m.sheen.rgb * (1.0 - m.sheen.w * 0.7) * 0.5;
-    let diffuse_ibl = diffuse_env * albedo * (1.0 - metallic) * occlusion * env_gain;
+    let diffuse_ibl = diffuse_env * (1.0 - metallic) * occlusion * env_gain;
     let ambient = diffuse_ibl + specular_ibl * occlusion + sheen_lobe;
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
     let rim = pow(1.0 - ndv, 3.0) * 0.02;
 
     // 自发光略微提亮：样本里的热煤/灯罩在 tone mapping 后比纯 PBR 更亮，
     // 不提这一档红色煤火会显得发灰，热折射少了“热源”。
-    var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
+    var color = direct + ambient + emissive + vec3<f32>(rim, rim, rim);
     // clearcoat 作为最外层介电层，按 (factor × Fresnel) 覆盖底层颜色。
     let clearcoat_weight = clamp(clearcoat_factor * clearcoat_fresnel, 0.0, 1.0);
     color = mix(
@@ -656,11 +832,12 @@ fn fs_transmission(in: VsOut) -> @location(0) vec4<f32> {
     // 透射区显示折射背景，并用 baseColor 着色（GlassHurricaneCandleHolder 的
     // logo 就在 baseColorTexture 里）；遮罩 0 区保持基色。
     var color = mix(base, refracted * base * absorb, transmission);
-    var emissive = m.emissive.rgb;
+    var emissive = m.emissive.rgb
+        * select(2.0, max(m.emissive.w, 0.0), m.flags4.y > 0.5);
     if (m.flags2.z > 0.5) {
         emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 6u)).rgb;
     }
-    color = color + specular + emissive * 2.0;
+    color = color + specular + emissive;
     return vec4<f32>(tonemap_pbr_neutral(color), 1.0);
 }
 
@@ -682,7 +859,8 @@ fn alpha_shade(in: VsOut) -> vec4<f32> {
     let metallic = clamp(m.params.x, 0.0, 1.0);
     let albedo = base.rgb;
     let diffuse = albedo * (1.0 - metallic) / 3.14159265;
-    var emissive = m.emissive.rgb;
+    var emissive = m.emissive.rgb
+        * select(2.0, max(m.emissive.w, 0.0), m.flags4.y > 0.5);
     if (m.flags2.z > 0.5) {
         emissive = emissive * textureSample(emissive_tex, samp, transform_uv(in.uv, 2u)).rgb;
     }
@@ -693,7 +871,7 @@ fn alpha_shade(in: VsOut) -> vec4<f32> {
         * (1.0 - metallic)
         * env_gain;
     let rim = pow(1.0 - ndv, 3.0) * 0.08;
-    var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
+    var color = direct + ambient + emissive + vec3<f32>(rim, rim, rim);
     return vec4<f32>(color, clamp(base.a, 0.0, 1.0));
 }
 
