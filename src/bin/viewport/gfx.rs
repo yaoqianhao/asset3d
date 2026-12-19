@@ -148,6 +148,15 @@ struct MaterialUniform {
     specular: [f32; 4],
     /// `KHR_materials_sheen`：rgb = sheenColorFactor，w = sheenRoughnessFactor。
     sheen: [f32; 4],
+    /// clearcoat：x = factor，y = roughness，z = normalScale，w 未用。
+    clearcoat: [f32; 4],
+    /// iridescence：x = factor，y = ior，z = thicknessMin（nm），w = thicknessMax（nm）。
+    iridescence: [f32; 4],
+    /// x = clearcoatTexture，y = clearcoatRoughnessTexture，z = clearcoatNormalTexture，
+    /// w = iridescenceTexture。
+    flags3: [f32; 4],
+    /// x = iridescenceThicknessTexture。
+    flags4: [f32; 4],
     /// x = alphaMask 开关，y = alphaCutoff。
     alpha: [f32; 4],
     /// 每个贴图槽位 2 个 vec4：`[offset.xy, 0, 0]` 与 `[scale.xy, rotation, 0]`。
@@ -402,7 +411,10 @@ impl Gfx {
                 label: Some("asset3d-viewport"),
                 required_features: wgpu::Features::empty(),
                 // 默认 limits 就够：顶点缓冲按 MB 级算，远没到上限。
-                required_limits: wgpu::Limits::default(),
+                required_limits: wgpu::Limits {
+                    max_sampled_textures_per_shader_stage: 20,
+                    ..wgpu::Limits::default()
+                },
                 memory_hints: wgpu::MemoryHints::default(),
             },
             None,
@@ -534,6 +546,11 @@ impl Gfx {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(15),
+                texture_entry(16),
+                texture_entry(17),
+                texture_entry(18),
+                texture_entry(19),
             ],
         });
 
@@ -577,6 +594,10 @@ impl Gfx {
                     attenuation_color: [1.0, 1.0, 1.0, 0.0],
                     specular: [1.0, 1.0, 1.0, 1.0],
                     sheen: [0.0, 0.0, 0.0, 0.0],
+                    clearcoat: [0.0, 0.0, 1.0, 0.0],
+                    iridescence: [0.0, 1.3, 100.0, 400.0],
+                    flags3: [0.0; 4],
+                    flags4: [0.0; 4],
                     alpha: [0.0, 0.5, 0.0, 0.0],
                     uv: uv_uniform(&[UvTransform::default(); UV_SLOT_COUNT]),
                 }),
@@ -645,6 +666,26 @@ impl Gfx {
                     wgpu::BindGroupEntry {
                         binding: 14,
                         resource: wgpu::BindingResource::Sampler(&ibl.sampler),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 15,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 16,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 17,
+                        resource: wgpu::BindingResource::TextureView(&flat_normal_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 18,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 19,
+                        resource: wgpu::BindingResource::TextureView(&white_view),
                     },
                 ],
             })
@@ -1999,6 +2040,25 @@ impl Gfx {
                             material.sheen_color[2],
                             material.sheen_roughness,
                         ],
+                        clearcoat: [
+                            material.clearcoat_factor,
+                            material.clearcoat_roughness,
+                            material.clearcoat_normal_scale,
+                            0.0,
+                        ],
+                        iridescence: [
+                            material.iridescence_factor,
+                            material.iridescence_ior,
+                            material.iridescence_thickness_min,
+                            material.iridescence_thickness_max,
+                        ],
+                        flags3: [
+                            flag(material.clearcoat_texture.is_some()),
+                            flag(material.clearcoat_roughness_texture.is_some()),
+                            flag(material.clearcoat_normal.is_some()),
+                            flag(material.iridescence_texture.is_some()),
+                        ],
+                        flags4: [flag(material.iridescence_thickness_texture.is_some()), 0.0, 0.0, 0.0],
                         alpha: [
                             if material.alpha_mask { 1.0 } else { 0.0 },
                             material.alpha_cutoff,
@@ -2032,6 +2092,13 @@ impl Gfx {
                     let emissive = upload(&material.emissive_texture, true);
                     let thickness = upload(&material.thickness_texture, false);
                     let transmission = upload(&material.transmission_texture, false);
+                    let clearcoat = upload(&material.clearcoat_texture, false);
+                    let clearcoat_roughness =
+                        upload(&material.clearcoat_roughness_texture, false);
+                    let clearcoat_normal = upload(&material.clearcoat_normal, false);
+                    let iridescence = upload(&material.iridescence_texture, false);
+                    let iridescence_thickness =
+                        upload(&material.iridescence_thickness_texture, false);
                     // 没贴图就绑兜底：白 × 系数 = 只用系数，平法线 = 不扰动法线，
                     // 黑 = 没有自发光。
                     let base_view = base.as_ref().unwrap_or(&self.white_view);
@@ -2043,6 +2110,14 @@ impl Gfx {
                     let emissive_view = emissive.as_ref().unwrap_or(&self.black_view);
                     let thickness_view = thickness.as_ref().unwrap_or(&self.white_view);
                     let transmission_view = transmission.as_ref().unwrap_or(&self.white_view);
+                    let clearcoat_view = clearcoat.as_ref().unwrap_or(&self.white_view);
+                    let clearcoat_roughness_view =
+                        clearcoat_roughness.as_ref().unwrap_or(&self.white_view);
+                    let clearcoat_normal_view =
+                        clearcoat_normal.as_ref().unwrap_or(&self.flat_normal_view);
+                    let iridescence_view = iridescence.as_ref().unwrap_or(&self.white_view);
+                    let iridescence_thickness_view =
+                        iridescence_thickness.as_ref().unwrap_or(&self.white_view);
                     let bind = Arc::new(self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                         // 用材质名做调试标签：抓帧（RenderDoc / PIX）时能直接看出
                         // 哪一段是哪个材质，比 20 个同名 "material-bind" 强。
@@ -2112,6 +2187,26 @@ impl Gfx {
                             wgpu::BindGroupEntry {
                                 binding: 14,
                                 resource: wgpu::BindingResource::Sampler(&self.ibl_sampler),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 15,
+                                resource: wgpu::BindingResource::TextureView(clearcoat_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 16,
+                                resource: wgpu::BindingResource::TextureView(clearcoat_roughness_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 17,
+                                resource: wgpu::BindingResource::TextureView(clearcoat_normal_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 18,
+                                resource: wgpu::BindingResource::TextureView(iridescence_view),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 19,
+                                resource: wgpu::BindingResource::TextureView(iridescence_thickness_view),
                             },
                         ],
                     }));

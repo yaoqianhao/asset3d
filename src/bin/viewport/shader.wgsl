@@ -39,6 +39,105 @@ fn tonemap_pbr_neutral(color: vec3<f32>) -> vec3<f32> {
     return mix(compressed, vec3<f32>(new_peak), g);
 }
 
+fn f_schlick_vec(f0: vec3<f32>, f90: vec3<f32>, cos_theta: f32) -> vec3<f32> {
+    return f0 + (f90 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
+fn fresnel0_to_ior(f0: vec3<f32>) -> vec3<f32> {
+    let sqrt_f0 = sqrt(clamp(f0, vec3<f32>(0.0), vec3<f32>(0.9999)));
+    return (vec3<f32>(1.0) + sqrt_f0) / (vec3<f32>(1.0) - sqrt_f0);
+}
+
+fn ior_to_fresnel0(transmitted_ior: vec3<f32>, incident_ior: vec3<f32>) -> vec3<f32> {
+    let ratio = (transmitted_ior - incident_ior) / (transmitted_ior + incident_ior);
+    return ratio * ratio;
+}
+
+fn eval_sensitivity(opd: f32, shift: vec3<f32>) -> vec3<f32> {
+    let phase = 2.0 * PI * opd * 1.0e-9;
+    let val = vec3<f32>(5.4856e-13, 4.4201e-13, 5.2481e-13);
+    let pos = vec3<f32>(1.6810e6, 1.7953e6, 2.2084e6);
+    let variance = vec3<f32>(4.3278e9, 9.3046e9, 6.6121e9);
+    var xyz = val * sqrt(2.0 * PI * variance) * cos(pos * phase + shift)
+        * exp(-(phase * phase) * variance);
+    xyz.x += 9.7470e-14 * sqrt(2.0 * PI * 4.5282e9)
+        * cos(2.2399e6 * phase + shift.x)
+        * exp(-4.5282e9 * phase * phase);
+    xyz /= 1.0685e-7;
+    return vec3<f32>(
+        3.2404542 * xyz.x - 0.9692660 * xyz.y + 0.0556434 * xyz.z,
+        -1.5371385 * xyz.x + 1.8760108 * xyz.y - 0.2040259 * xyz.z,
+        -0.4985314 * xyz.x + 0.0415560 * xyz.y + 1.0572252 * xyz.z,
+    );
+}
+
+/// KHR_materials_iridescence 的薄膜干涉（Belcour 2017），与 Sample Viewer 同公式。
+fn eval_iridescence(
+    outside_ior: f32,
+    eta2: f32,
+    cos_theta1: f32,
+    thin_film_thickness: f32,
+    base_f0: vec3<f32>,
+) -> vec3<f32> {
+    let iridescence_ior = mix(
+        outside_ior,
+        eta2,
+        smoothstep(0.0, 0.03, thin_film_thickness),
+    );
+    let sin_theta2_sq = (outside_ior / iridescence_ior)
+        * (outside_ior / iridescence_ior)
+        * (1.0 - cos_theta1 * cos_theta1);
+    let cos_theta2_sq = 1.0 - sin_theta2_sq;
+    if (cos_theta2_sq < 0.0) {
+        return vec3<f32>(1.0);
+    }
+    let cos_theta2 = sqrt(cos_theta2_sq);
+    let r0 = (iridescence_ior - outside_ior) / (iridescence_ior + outside_ior);
+    let r12 = r0 + (1.0 - r0) * pow(clamp(1.0 - cos_theta1, 0.0, 1.0), 5.0);
+    let r21 = r12;
+    let t121 = 1.0 - r12;
+    let phi12 = select(0.0, PI, iridescence_ior < outside_ior);
+    let phi21 = PI - phi12;
+    let base_ior = fresnel0_to_ior(base_f0);
+    let r1 = ior_to_fresnel0(base_ior, vec3<f32>(iridescence_ior));
+    let r23 = f_schlick_vec(r1, vec3<f32>(1.0), cos_theta2);
+    var phi23 = vec3<f32>(0.0);
+    if (base_ior.x < iridescence_ior) { phi23.x = PI; }
+    if (base_ior.y < iridescence_ior) { phi23.y = PI; }
+    if (base_ior.z < iridescence_ior) { phi23.z = PI; }
+    let opd = 2.0 * iridescence_ior * thin_film_thickness * cos_theta2;
+    let phi = vec3<f32>(phi21) + phi23;
+    let r123 = clamp(vec3<f32>(r12) * r23, vec3<f32>(1e-5), vec3<f32>(0.9999));
+    let rs = (t121 * t121) * r23 / (vec3<f32>(1.0) - r123);
+    let c0 = vec3<f32>(r12) + rs;
+    var result = c0;
+    var cm = rs - vec3<f32>(t121);
+    for (var m = 1; m <= 2; m = m + 1) {
+        cm = cm * sqrt(r123);
+        let fm = f32(m);
+        result += cm * (2.0 * eval_sensitivity(fm * opd, fm * phi));
+    }
+    return max(result, vec3<f32>(0.0));
+}
+
+fn clearcoat_spec(n: vec3<f32>, v: vec3<f32>, l: vec3<f32>, roughness: f32) -> f32 {
+    let ndl = max(dot(n, l), 0.0);
+    if (ndl <= 0.0) {
+        return 0.0;
+    }
+    let ndv = max(dot(n, v), 1e-4);
+    let h = normalize(l + v);
+    let ndh = max(dot(n, h), 0.0);
+    let a = roughness * roughness;
+    let a2 = a * a;
+    let denom = ndh * ndh * (a2 - 1.0) + 1.0;
+    let d = a2 / max(PI * denom * denom, 1e-6);
+    let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
+    let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4))
+        * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
+    return d * g / max(4.0 * ndl * ndv, 1e-4);
+}
+
 struct PointLight {
     // xyz = 世界坐标，w = range（0 = 无截断）。
     position_range: vec4<f32>,
@@ -81,6 +180,15 @@ struct Material {
     specular: vec4<f32>,
     // rgb = sheenColorFactor，w = sheenRoughnessFactor。
     sheen: vec4<f32>,
+    // clearcoat: x = factor, y = roughness, z = normal scale.
+    clearcoat: vec4<f32>,
+    // iridescence: x = factor, y = ior, z = thicknessMin (nm), w = thicknessMax (nm).
+    iridescence: vec4<f32>,
+    // x = clearcoatTexture, y = clearcoatRoughnessTexture,
+    // z = clearcoatNormalTexture, w = iridescenceTexture.
+    flags3: vec4<f32>,
+    // x = iridescenceThicknessTexture.
+    flags4: vec4<f32>,
     // x = alphaMode MASK，y = alphaCutoff。
     alpha: vec4<f32>,
     // 每个贴图槽位 2 个 vec4：offset（xy）与 scale/rotation（xy=scale, z=rotation）。
@@ -106,6 +214,11 @@ struct Material {
 @group(1) @binding(12) var specular_env_tex: texture_cube<f32>;
 @group(1) @binding(13) var brdf_lut_tex: texture_2d<f32>;
 @group(1) @binding(14) var ibl_sampler: sampler;
+@group(1) @binding(15) var clearcoat_tex: texture_2d<f32>;
+@group(1) @binding(16) var clearcoat_roughness_tex: texture_2d<f32>;
+@group(1) @binding(17) var clearcoat_normal_tex: texture_2d<f32>;
+@group(1) @binding(18) var iridescence_tex: texture_2d<f32>;
+@group(1) @binding(19) var iridescence_thickness_tex: texture_2d<f32>;
 // 全体关节矩阵，按顶点里的索引随机访问。运行时长度数组，容量由缓冲大小决定。
 @group(2) @binding(0) var<storage, read> bones: array<mat4x4<f32>>;
 // 透射 pass 专用：不透明场景的屏幕颜色。
@@ -244,6 +357,29 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // KHR_materials_clearcoat：独立法线 + 权重/粗糙度贴图。
+    var clearcoat_factor = clamp(m.clearcoat.x, 0.0, 1.0);
+    var clearcoat_roughness = clamp(m.clearcoat.y, 0.0, 1.0);
+    if (m.flags3.x > 0.5) {
+        clearcoat_factor *= textureSample(clearcoat_tex, samp, in.uv).r;
+    }
+    if (m.flags3.y > 0.5) {
+        clearcoat_roughness *= textureSample(clearcoat_roughness_tex, samp, in.uv).g;
+    }
+    clearcoat_roughness = clamp(clearcoat_roughness, 0.04, 1.0);
+    var clearcoat_normal = n;
+    if (clearcoat_factor > 0.0 && m.flags3.z > 0.5) {
+        let sampled = textureSample(clearcoat_normal_tex, samp, in.uv).xyz * 2.0
+            - vec3<f32>(1.0);
+        let scaled = vec2<f32>(sampled.x, sampled.y) * m.clearcoat.z;
+        let nz = sqrt(max(1.0 - dot(scaled, scaled), 0.0));
+        let basis = tangent_basis(in.world, n, in.uv);
+        let perturbed = basis.t * scaled.x - basis.b * scaled.y + n * nz;
+        if (dot(perturbed, perturbed) > 1e-12) {
+            clearcoat_normal = normalize(perturbed);
+        }
+    }
+
     // ---- 基色与 PBR 系数 ----
     var albedo = m.base_color.rgb;
     var base_sample = vec4<f32>(1.0, 1.0, 1.0, 1.0);
@@ -310,11 +446,46 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 反射率（SpecularSilkPouf 用 [10, 0.6, 0] 得到红色丝光高光）。
     let dielectric_f0 = min(vec3<f32>(0.04) * m.specular.yzw, vec3<f32>(1.0)) * m.specular.x;
     let f0 = mix(dielectric_f0, albedo, metallic);
+    var irid_factor = 0.0;
+    var irid_fresnel = vec3<f32>(0.0);
+    if (m.iridescence.x > 0.0 && m.iridescence.w > 0.0) {
+        var thickness = m.iridescence.w;
+        if (m.flags4.x > 0.5) {
+            let thickness_sample = textureSample(
+                iridescence_thickness_tex,
+                samp,
+                in.uv,
+            ).g;
+            thickness = mix(m.iridescence.z, m.iridescence.w, thickness_sample);
+        }
+        if (m.flags3.w > 0.5) {
+            irid_factor = m.iridescence.x
+                * textureSample(iridescence_tex, samp, in.uv).r;
+        } else {
+            irid_factor = m.iridescence.x;
+        }
+        irid_factor = clamp(irid_factor, 0.0, 1.0);
+        if (thickness > 0.0) {
+            irid_fresnel = eval_iridescence(
+                1.0,
+                max(m.iridescence.y, 1.0),
+                ndv,
+                thickness,
+                f0,
+            );
+        } else {
+            irid_factor = 0.0;
+        }
+    }
     let a = roughness * roughness;
     let a2 = a * a;
     let denom = ndh * ndh * (a2 - 1.0) + 1.0;
     let d = a2 / max(PI * denom * denom, 1e-6);
-    let f = f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdh, 5.0);
+    let f = mix(
+        f0 + (vec3<f32>(1.0) - f0) * pow(1.0 - vdh, 5.0),
+        irid_fresnel,
+        irid_factor,
+    );
     let k = (roughness + 1.0) * (roughness + 1.0) / 8.0;
     let g = (ndl / max(ndl * (1.0 - k) + k, 1e-4)) * (ndv / max(ndv * (1.0 - k) + k, 1e-4));
     let spec = d * f * g / max(4.0 * ndl * ndv, 1e-4);
@@ -323,6 +494,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let light_color = vec3<f32>(1.0) * u.light.w;
     let diffuse = albedo * (1.0 - metallic) * (1.0 / PI);
     let direct_main = (diffuse + spec) * light_color * ndl;
+    let clearcoat_ndv = max(dot(clearcoat_normal, v), 1e-4);
+    let clearcoat_ior = clamp(m.volume.z, 1.0, 2.5);
+    let clearcoat_f0 = pow((clearcoat_ior - 1.0) / (clearcoat_ior + 1.0), 2.0);
+    let clearcoat_fresnel = clearcoat_f0 + (1.0 - clearcoat_f0)
+        * pow(1.0 - clearcoat_ndv, 5.0);
+    var clearcoat_direct = clearcoat_spec(clearcoat_normal, v, l, clearcoat_roughness)
+        * light_color
+        * max(dot(clearcoat_normal, l), 0.0);
     // KHR_lights_punctual：1/d² 衰减 + range 的 (1 - (d/range)^4)^2 截断。
     var point_direct = vec3<f32>(0.0);
     for (var i = 0u; i < 8u; i = i + 1u) {
@@ -345,6 +524,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // 与 Sample Viewer 的曝光观感对齐：点光源亮度在简单 Reinhard
             // 色调映射下需要约 4 倍补偿，否则光斑偏小、颜色偏灰。
             point_direct += diffuse * u.point_lights[i].color_intensity.rgb * attenuation * point_ndl * 4.0;
+            if (clearcoat_factor > 0.0) {
+                let cc_ndl = max(dot(clearcoat_normal, lp), 0.0);
+                clearcoat_direct += clearcoat_spec(
+                    clearcoat_normal,
+                    v,
+                    lp,
+                    clearcoat_roughness,
+                ) * u.point_lights[i].color_intensity.rgb * attenuation * cc_ndl * 4.0;
+            }
         }
     }
     let direct = direct_main + point_direct;
@@ -362,10 +550,21 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         ibl_sampler,
         vec2<f32>(clamp(ndv, 0.0, 1.0), clamp(roughness, 0.0, 1.0)),
     ).rg;
-    let ibl_fresnel = f0 * brdf.x + vec3<f32>(brdf.y);
+    let ibl_fresnel = mix(
+        f0 * brdf.x + vec3<f32>(brdf.y),
+        irid_fresnel * brdf.x + vec3<f32>(brdf.y),
+        irid_factor,
+    );
     // 点光源测试场景保持暗背景；普通资产使用完整环境。
     let env_gain = mix(1.0, 0.25, step(0.5, u.point_count.x));
     let specular_ibl = specular_env * ibl_fresnel * env_gain;
+    let clearcoat_reflect = reflect(-v, clearcoat_normal);
+    let clearcoat_ibl = textureSampleLevel(
+        specular_env_tex,
+        ibl_sampler,
+        clearcoat_reflect,
+        clearcoat_roughness * 4.0,
+    ).rgb * env_gain;
     // KHR_materials_sheen：掠射角丝光，按 sheenRoughness 做简单像素近似。
     let sheen_lobe = pow(1.0 - ndv, 3.0) * m.sheen.rgb * (1.0 - m.sheen.w * 0.7) * 0.5;
     let diffuse_ibl = diffuse_env * albedo * (1.0 - metallic) * occlusion * env_gain;
@@ -376,6 +575,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 自发光略微提亮：样本里的热煤/灯罩在 tone mapping 后比纯 PBR 更亮，
     // 不提这一档红色煤火会显得发灰，热折射少了“热源”。
     var color = direct + ambient + emissive * 2.0 + vec3<f32>(rim, rim, rim);
+    // clearcoat 作为最外层介电层，按 (factor × Fresnel) 覆盖底层颜色。
+    let clearcoat_weight = clamp(clearcoat_factor * clearcoat_fresnel, 0.0, 1.0);
+    color = mix(
+        color,
+        clearcoat_direct + clearcoat_ibl,
+        clearcoat_weight,
+    );
     // 场景目标是线性 HDR；色调映射统一放在 tonemap pass / 最终合成。
     return vec4<f32>(color, 1.0);
 }

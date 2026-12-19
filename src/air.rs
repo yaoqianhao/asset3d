@@ -279,6 +279,11 @@ pub mod slot {
     pub const ROUGHNESS: &str = "roughnessTexture";
     pub const OCCLUSION: &str = "occlusionTexture";
     pub const EMISSIVE: &str = "emissiveTexture";
+    pub const CLEARCOAT: &str = "clearcoatTexture";
+    pub const CLEARCOAT_ROUGHNESS: &str = "clearcoatRoughnessTexture";
+    pub const CLEARCOAT_NORMAL: &str = "clearcoatNormalTexture";
+    pub const IRIDESCENCE: &str = "iridescenceTexture";
+    pub const IRIDESCENCE_THICKNESS: &str = "iridescenceThicknessTexture";
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -478,10 +483,58 @@ pub struct AirMaterialExtension {
     /// `KHR_materials_sheen.sheenRoughnessFactor`（默认 0）。
     #[serde(default, skip_serializing_if = "is_zero_f32")]
     pub sheen_roughness_factor: f32,
+    /// `KHR_materials_clearcoat.clearcoatFactor`（默认 0）。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub clearcoat_factor: f32,
+    /// `clearcoatTexture`（R 通道控制 clearcoat 权重）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearcoat_texture: Option<u32>,
+    /// `KHR_materials_clearcoat.clearcoatRoughnessFactor`（默认 0）。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub clearcoat_roughness_factor: f32,
+    /// `clearcoatRoughnessTexture`（G 通道）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearcoat_roughness_texture: Option<u32>,
+    /// `clearcoatNormalTexture`。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clearcoat_normal_texture: Option<u32>,
+    /// `clearcoatNormalTexture.scale`（默认 1）。
+    #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
+    pub clearcoat_normal_scale: f32,
+    /// `KHR_materials_iridescence.iridescenceFactor`（默认 0）。
+    #[serde(default, skip_serializing_if = "is_zero_f32")]
+    pub iridescence_factor: f32,
+    /// `iridescenceTexture`（R 通道控制权重）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iridescence_texture: Option<u32>,
+    /// `KHR_materials_iridescence.iridescenceIor`（默认 1.3）。
+    #[serde(default = "default_iridescence_ior")]
+    pub iridescence_ior: f32,
+    /// 薄膜厚度下限（nm，默认 100）。
+    #[serde(default = "default_iridescence_thickness_min")]
+    pub iridescence_thickness_min: f32,
+    /// 薄膜厚度上限（nm，默认 400）。
+    #[serde(default = "default_iridescence_thickness_max")]
+    pub iridescence_thickness_max: f32,
+    /// `iridescenceThicknessTexture`（G 通道）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iridescence_thickness_texture: Option<u32>,
 }
 
 fn default_one_f32() -> f32 {
     1.0
+}
+
+fn default_iridescence_ior() -> f32 {
+    1.3
+}
+
+fn default_iridescence_thickness_min() -> f32 {
+    100.0
+}
+
+fn default_iridescence_thickness_max() -> f32 {
+    400.0
 }
 
 fn is_one_f32(value: &f32) -> bool {

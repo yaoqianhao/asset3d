@@ -17,6 +17,19 @@ AIGC:
 
 ## [Unreleased]
 
+### 材质扩展：KHR_materials_clearcoat 与 KHR_materials_iridescence
+
+- clearcoat：
+  - 解析 `clearcoatFactor`、`clearcoatTexture`（R）、`clearcoatRoughnessFactor`、`clearcoatRoughnessTexture`（G）、`clearcoatNormalTexture` 与 scale；
+  - 独立法线/粗糙度计算，direct light 与 IBL 都叠加 clearcoat 介电高光，按 `factor × Fresnel` 覆盖底层；
+  - AIR 保存全部参数与纹理引用，旧 AIR 文件按默认值兼容。
+- iridescence：
+  - 解析 `iridescenceFactor`、`iridescenceTexture`（R）、`iridescenceIor`、thickness min/max 与 thicknessTexture（G）；
+  - 采用与 glTF Sample Viewer 相同的 Belcour 薄膜干涉公式，输出 iridescence Fresnel，替换 direct/IBL 高光的 Fresnel；
+  - thickness 纹理按 min/max 插值，纹理缺失时使用 thicknessMaximum。
+- 材质 bind group 增加 5 个纹理槽，`max_sampled_textures_per_shader_stage` 放宽到 20。
+- `CompareClearcoat`、`CompareIridescence`、`ClearCoatTest`、`IridescenceLamp` 验证通过；源/AIR 逐像素一致；完整测试通过。
+
 ### 渲染质量：mipmap、4x MSAA、HDR 与程序化 IBL
 
 参考 `glTF-Sample-Renderer` 的渲染路径，分两阶段补齐视口质量：

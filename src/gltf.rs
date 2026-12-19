@@ -354,12 +354,78 @@ pub fn import(
             .and_then(Value::as_f64)
             .unwrap_or(0.0)
             .clamp(0.0, 1.0) as f32;
+        let clearcoat = extensions.and_then(|ext| ext.get("KHR_materials_clearcoat"));
+        let clearcoat_factor = clearcoat
+            .and_then(|ext| ext.get("clearcoatFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let clearcoat_texture = resolve_texture(
+            &g,
+            clearcoat.and_then(|ext| ext.get("clearcoatTexture")),
+            &texture_of_image,
+        );
+        let clearcoat_roughness_factor = clearcoat
+            .and_then(|ext| ext.get("clearcoatRoughnessFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let clearcoat_roughness_texture = resolve_texture(
+            &g,
+            clearcoat.and_then(|ext| ext.get("clearcoatRoughnessTexture")),
+            &texture_of_image,
+        );
+        let clearcoat_normal_texture = resolve_texture(
+            &g,
+            clearcoat.and_then(|ext| ext.get("clearcoatNormalTexture")),
+            &texture_of_image,
+        );
+        let clearcoat_normal_scale = clearcoat
+            .and_then(|ext| ext.pointer("/clearcoatNormalTexture/scale"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0)
+            .max(0.0) as f32;
+        let iridescence = extensions.and_then(|ext| ext.get("KHR_materials_iridescence"));
+        let iridescence_factor = iridescence
+            .and_then(|ext| ext.get("iridescenceFactor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0)
+            .clamp(0.0, 1.0) as f32;
+        let iridescence_texture = resolve_texture(
+            &g,
+            iridescence.and_then(|ext| ext.get("iridescenceTexture")),
+            &texture_of_image,
+        );
+        let iridescence_ior = iridescence
+            .and_then(|ext| ext.get("iridescenceIor"))
+            .and_then(Value::as_f64)
+            .unwrap_or(1.3)
+            .max(1.0) as f32;
+        let iridescence_thickness_min = iridescence
+            .and_then(|ext| ext.get("iridescenceThicknessMinimum"))
+            .and_then(Value::as_f64)
+            .unwrap_or(100.0)
+            .max(0.0) as f32;
+        let iridescence_thickness_max = iridescence
+            .and_then(|ext| ext.get("iridescenceThicknessMaximum"))
+            .and_then(Value::as_f64)
+            .unwrap_or(400.0)
+            .max(0.0) as f32;
+        let iridescence_thickness_texture = resolve_texture(
+            &g,
+            iridescence.and_then(|ext| ext.get("iridescenceThicknessTexture")),
+            &texture_of_image,
+        );
         if scatter > 0.0 {
             scatter_materials += 1;
         }
         let has_specular = extensions
             .is_some_and(|ext| ext.get("KHR_materials_specular").is_some());
         let has_sheen = extensions.is_some_and(|ext| ext.get("KHR_materials_sheen").is_some());
+        let has_clearcoat = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_clearcoat").is_some());
+        let has_iridescence = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_iridescence").is_some());
         if transmission > 0.0
             || thickness > 0.0
             || thickness_texture.is_some()
@@ -369,6 +435,8 @@ pub fn import(
             || unlit
             || has_specular
             || has_sheen
+            || has_clearcoat
+            || has_iridescence
         {
             doc.material_extensions.push(crate::air::AirMaterialExtension {
                 material: material_index as u32,
@@ -391,6 +459,18 @@ pub fn import(
                 specular_color_factor,
                 sheen_color_factor,
                 sheen_roughness_factor,
+                clearcoat_factor,
+                clearcoat_texture,
+                clearcoat_roughness_factor,
+                clearcoat_roughness_texture,
+                clearcoat_normal_texture,
+                clearcoat_normal_scale,
+                iridescence_factor,
+                iridescence_texture,
+                iridescence_ior,
+                iridescence_thickness_min,
+                iridescence_thickness_max,
+                iridescence_thickness_texture,
             });
         }
     }

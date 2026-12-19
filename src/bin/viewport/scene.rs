@@ -122,6 +122,20 @@ pub struct Material {
     pub ior: f32,
     /// `KHR_materials_dispersion.dispersion`。
     pub dispersion: f32,
+    /// `KHR_materials_clearcoat`。
+    pub clearcoat_factor: f32,
+    pub clearcoat_roughness: f32,
+    pub clearcoat_normal_scale: f32,
+    pub clearcoat_texture: Option<Arc<TexImage>>,
+    pub clearcoat_roughness_texture: Option<Arc<TexImage>>,
+    pub clearcoat_normal: Option<Arc<TexImage>>,
+    /// `KHR_materials_iridescence`。
+    pub iridescence_factor: f32,
+    pub iridescence_ior: f32,
+    pub iridescence_thickness_min: f32,
+    pub iridescence_thickness_max: f32,
+    pub iridescence_texture: Option<Arc<TexImage>>,
+    pub iridescence_thickness_texture: Option<Arc<TexImage>>,
     /// 每个贴图槽位的 `KHR_texture_transform`；animatable。
     pub uv: [UvTransform; UV_SLOT_COUNT],
 }
@@ -238,6 +252,11 @@ impl Material {
             && self.roughness_texture.is_none()
             && self.occlusion.is_none()
             && self.emissive_texture.is_none()
+            && self.clearcoat_texture.is_none()
+            && self.clearcoat_roughness_texture.is_none()
+            && self.clearcoat_normal.is_none()
+            && self.iridescence_texture.is_none()
+            && self.iridescence_thickness_texture.is_none()
             && self.transmission <= 0.01
             && !self.alpha_blend
             && !self.alpha_mask
@@ -280,6 +299,18 @@ impl Material {
             attenuation_distance: 0.0,
             ior: 1.5,
             dispersion: 0.0,
+            clearcoat_factor: 0.0,
+            clearcoat_roughness: 0.0,
+            clearcoat_normal_scale: 1.0,
+            clearcoat_texture: None,
+            clearcoat_roughness_texture: None,
+            clearcoat_normal: None,
+            iridescence_factor: 0.0,
+            iridescence_ior: 1.3,
+            iridescence_thickness_min: 100.0,
+            iridescence_thickness_max: 400.0,
+            iridescence_texture: None,
+            iridescence_thickness_texture: None,
             uv: [UvTransform::default(); UV_SLOT_COUNT],
         }
     }
@@ -1688,6 +1719,13 @@ fn material_of(
         .find(|extension| extension.material == index);
     let thickness_texture = load(extension.and_then(|extension| extension.thickness_texture));
     let transmission_texture = load(extension.and_then(|extension| extension.transmission_texture));
+    let clearcoat_texture = load(extension.and_then(|extension| extension.clearcoat_texture));
+    let clearcoat_roughness_texture =
+        load(extension.and_then(|extension| extension.clearcoat_roughness_texture));
+    let clearcoat_normal = load(extension.and_then(|extension| extension.clearcoat_normal_texture));
+    let iridescence_texture = load(extension.and_then(|extension| extension.iridescence_texture));
+    let iridescence_thickness_texture =
+        load(extension.and_then(|extension| extension.iridescence_thickness_texture));
 
     // 强度与系数一律收口到合法区间：坏数据不该让整块面变黑或爆白。
     let scale = |value: f32| {
@@ -1787,6 +1825,32 @@ fn material_of(
         dispersion: extension
             .map(|extension| extension.dispersion.max(0.0))
             .unwrap_or(0.0),
+        clearcoat_factor: extension
+            .map(|extension| extension.clearcoat_factor.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        clearcoat_roughness: extension
+            .map(|extension| extension.clearcoat_roughness_factor.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        clearcoat_normal_scale: extension
+            .map(|extension| extension.clearcoat_normal_scale.max(0.0))
+            .unwrap_or(1.0),
+        clearcoat_texture,
+        clearcoat_roughness_texture,
+        clearcoat_normal,
+        iridescence_factor: extension
+            .map(|extension| extension.iridescence_factor.clamp(0.0, 1.0))
+            .unwrap_or(0.0),
+        iridescence_ior: extension
+            .map(|extension| extension.iridescence_ior.max(1.0))
+            .unwrap_or(1.3),
+        iridescence_thickness_min: extension
+            .map(|extension| extension.iridescence_thickness_min.max(0.0))
+            .unwrap_or(100.0),
+        iridescence_thickness_max: extension
+            .map(|extension| extension.iridescence_thickness_max.max(0.0))
+            .unwrap_or(400.0),
+        iridescence_texture,
+        iridescence_thickness_texture,
         uv,
     }
 }
