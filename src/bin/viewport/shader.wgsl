@@ -977,6 +977,24 @@ struct PeelOut {
     @location(1) depth: vec4<f32>,
 };
 
+struct ScatterFrontOut {
+    @location(0) color: vec4<f32>,
+    @location(1) depth: vec4<f32>,
+};
+
+/// 独立散射 framebuffer：前景颜色 + depth + material ID（alpha）。
+@fragment
+fn fs_scatter_front(in: VsOut) -> ScatterFrontOut {
+    let depth = in.clip.z / max(in.clip.w, 1e-6);
+    var out: ScatterFrontOut;
+    out.color = vec4<f32>(
+        scatter_source_color(in),
+        clamp(m.volume2.w / 255.0, 0.0, 1.0),
+    );
+    out.depth = vec4<f32>(depth, 0.0, 0.0, 1.0);
+    return out;
+}
+
 /// 单层深度剥离：`prev_depth` 是上一层的深度（第一层绑 1.0）。
 /// 丢弃 <= prev 的片元后，深度测试会选出下一层最近表面。
 @fragment
@@ -1076,6 +1094,9 @@ fn get_subsurface_scattering(
             vec2<f32>(1.0),
         );
         let sample = textureSample(scatter_tex, scatter_sampler, sample_uv);
+        if (abs(sample.a - center.a) > 0.002) {
+            continue;
+        }
         let sample_depth = textureLoad(
             prev_depth,
             vec2<i32>(sample_uv * dims),
@@ -1202,7 +1223,8 @@ fn fs_scatter_composite(in: VsOut) -> @location(0) vec4<f32> {
     let spec = min(d * f * g / max(4.0 * ndl * ndv, 1e-4), 8.0) * 1.6 * light_gain;
     let rim = pow(1.0 - ndv, 3.0) * 0.18;
 
-    let mask = clamp(diffuse.a, 0.0, 1.0);
+    // 散射前景 alpha 是 material ID，不是覆盖率。
+    let mask = 1.0;
     var color = mix(transmitted, scattered + max(m.scatter_color.rgb, vec3<f32>(0.0)) * 0.05, mask);
     color = color + vec3<f32>(spec * 0.9 + rim);
     return vec4<f32>(tonemap_pbr_neutral(color), 1.0);

@@ -17,6 +17,17 @@ AIGC:
 
 ## [Unreleased]
 
+### 散射：独立 framebuffer 与 material ID 分组
+
+- 新增独立 `scatter_front` framebuffer：
+  - color（`Rgba16Float`，alpha 存 material ID）
+  - front depth（`R32Float`）
+  - 独立深度测试 buffer
+- scatter pass 不再依赖深度剥离的第一层作为采样源，直接写入参考实现的散射前景 framebuffer。
+- Burley 屏幕空间采样按 `center.a == sample.a` 做 material ID 分组，避免不同散射材质互相扩散。
+- 散射前景颜色（IBL + 点光源）和深度与参考 `scatter.frag`/`getSubsurfaceScattering` 对齐。
+- `ScatterAnemone`、`ScatteringSkull` 验证；源/AIR 逐像素一致；完整测试通过。
+
 ### KHR_materials_scatter：完整多重散射模型
 
 - 散射前景颜色改为参考 `scatter.frag` 的 IBL + 点光源漫反射颜色，不再只输出基色。
