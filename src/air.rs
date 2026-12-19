@@ -30,6 +30,9 @@ pub struct AirDoc {
     pub units: AirUnits,
     #[serde(default)]
     pub nodes: Vec<AirNode>,
+    /// `KHR_lights_punctual` 的节点点光源（目前保留 point 类型）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lights: Vec<AirLight>,
     #[serde(default)]
     pub meshes: Vec<AirMesh>,
     #[serde(default)]
@@ -136,7 +139,33 @@ impl Default for AirUnits {
     }
 }
 
-/// 场景图节点。索引即数组下标，`parent` / `mesh` / `skin` 都引用这些下标。
+/// `KHR_lights_punctual` 光源；位置/朝向由挂载节点决定。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AirLight {
+    /// 挂载它的节点下标。
+    pub node: u32,
+    /// 目前只保留 `point`；其他类型导入时忽略。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default = "default_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_light_intensity")]
+    pub intensity: f32,
+    /// 0 表示没有距离截断。
+    #[serde(default)]
+    pub range: f32,
+}
+
+fn default_light_color() -> [f32; 3] {
+    [1.0, 1.0, 1.0]
+}
+
+fn default_light_intensity() -> f32 {
+    1.0
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AirNode {
     pub index: u32,
@@ -434,6 +463,9 @@ pub struct AirMaterialExtension {
     /// `alphaCutoff`（默认 0.5）。
     #[serde(default = "default_alpha_cutoff", skip_serializing_if = "is_half_f32")]
     pub alpha_cutoff: f32,
+    /// `KHR_materials_unlit`：直接输出 baseColor，不参与光照。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unlit: bool,
     /// `KHR_materials_specular.specularFactor`（默认 1）。
     #[serde(default = "default_one_f32", skip_serializing_if = "is_one_f32")]
     pub specular_factor: f32,
@@ -826,6 +858,7 @@ impl AirDoc {
             },
             units: AirUnits::default(),
             nodes: Vec::new(),
+            lights: Vec::new(),
             meshes: Vec::new(),
             materials: Vec::new(),
             textures: Vec::new(),

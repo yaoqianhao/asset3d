@@ -20,6 +20,13 @@
 
 const PI: f32 = 3.14159265;
 
+struct PointLight {
+    // xyz = 世界坐标，w = range（0 = 无截断）。
+    position_range: vec4<f32>,
+    // rgb = color * intensity。
+    color_intensity: vec4<f32>,
+};
+
 struct Uniforms {
     view_proj: mat4x4<f32>,
     // xyz = 主光源方向（世界空间，指向光源），w = 强度；0 表示关闭主光源。
@@ -27,6 +34,9 @@ struct Uniforms {
     light: vec4<f32>,
     // 相机世界坐标（w 未用）：法线贴图与高光都需要视线方向。
     camera_pos: vec4<f32>,
+    // x = 点光源数量。
+    point_count: vec4<f32>,
+    point_lights: array<PointLight, 8>,
 };
 
 struct Material {
@@ -226,6 +236,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             discard;
         }
     }
+    if (m.alpha.z > 0.5) {
+        return vec4<f32>(albedo, 1.0);
+    }
     var metallic = m.params.x;
     var roughness = clamp(m.params.y, 0.04, 1.0);
     var ao = 1.0;
@@ -285,7 +298,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // u.light.w = 光源强度；关闭主光源时传 0，只保留环境/自发光。
     let light_color = vec3<f32>(1.0) * u.light.w;
     let diffuse = albedo * (1.0 - metallic) * (1.0 / PI);
-    let direct = (diffuse + spec) * light_color * ndl;
+    let direct_main = (diffuse + spec) * light_color * ndl;
+    // KHR_lights_punctual：1/d² 衰减 + range 的 (1 - (d/range)^4)^2 截断。
+    var point_direct = vec3<f32>(0.0);
+    for (var i = 0u; i < 8u; i = i + 1u) {
+        if (f32(i) >= u.point_count.x) {
+            break;
+        }
+        let pr = u.point_lights[i].position_range;
+        let to_light = pr.xyz - in.world;
+        let dist2 = max(dot(to_light, to_light), 1e-4);
+        let dist = sqrt(dist2);
+        let lp = to_light / dist;
+        let point_ndl = max(dot(n, lp), 0.0);
+        if (point_ndl > 0.0) {
+            var attenuation = 1.0 / dist2;
+            if (pr.w > 0.0) {
+                let ratio = clamp(dist / pr.w, 0.0, 1.0);
+                let window = max(1.0 - pow(ratio, 4.0), 0.0);
+                attenuation *= window * window;
+            }
+            // 与 Sample Viewer 的曝光观感对齐：点光源亮度在简单 Reinhard
+            // 色调映射下需要约 4 倍补偿，否则光斑偏小、颜色偏灰。
+            point_direct += diffuse * u.point_lights[i].color_intensity.rgb * attenuation * point_ndl * 4.0;
+        }
+    }
+    let direct = direct_main + point_direct;
     // 程序化环境反射：金属没有漫反射，只靠方向光时背光面会变成死黑
     // （Suzanne 的眼睛、金戒指等样本会失去基色）。用天空/地面渐变 + 高光方向
     // 近似一张简单环境图，按 Fresnel 和粗糙度衰减后叠进去。
@@ -297,8 +335,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let env_spec = env_color * env_fresnel * (1.0 - roughness * 0.75) * 0.65;
     // KHR_materials_sheen：掠射角丝光，按 sheenRoughness 做简单像素近似。
     let sheen_lobe = pow(1.0 - ndv, 3.0) * m.sheen.rgb * (1.0 - m.sheen.w * 0.7) * 0.5;
-    // 环境项给到 0.35：纯方向光下背光面全是死黑，资产细节看不出来；被 AO 压暗。
-    let ambient = albedo * (1.0 - metallic) * 0.35 * occlusion + env_spec + sheen_lobe;
+    // 有资产自带点光源时把环境底噪压低，否则颜色会被灰色环境冲淡；
+    // 没有点光源时保持原来的 0.35 补光。
+    let ambient_base = mix(0.35, 0.08, step(0.5, u.point_count.x));
+    let ambient = albedo * (1.0 - metallic) * ambient_base * occlusion + env_spec + sheen_lobe;
     // 一点点轮廓光，纯黑背景下更容易看清剪影。
     let rim = pow(1.0 - ndv, 3.0) * 0.10;
 

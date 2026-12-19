@@ -121,6 +121,43 @@ pub fn import(
         })
         .collect();
 
+    // `KHR_lights_punctual`：节点挂 light 下标，参数在顶层 extensions 里。
+    let lights = g
+        .json
+        .pointer("/extensions/KHR_lights_punctual/lights")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    doc.lights = nodes
+        .iter()
+        .enumerate()
+        .filter_map(|(node_index, node)| {
+            let index = node
+                .pointer("/extensions/KHR_lights_punctual/light")
+                .and_then(Value::as_u64)? as usize;
+            let light = lights.get(index)?;
+            if light.get("type").and_then(Value::as_str).unwrap_or("point") != "point" {
+                return None;
+            }
+            Some(crate::air::AirLight {
+                node: node_index as u32,
+                kind: "point".to_string(),
+                name: light.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                color: read_fixed(light.get("color"), 3, 1.0),
+                intensity: light
+                    .get("intensity")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(1.0)
+                    .max(0.0) as f32,
+                range: light
+                    .get("range")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0)
+                    .max(0.0) as f32,
+            })
+        })
+        .collect();
+
     // ---- 材质与贴图 ----
     let images = g.array("images");
     let mut texture_of_image: HashMap<u32, u32> = HashMap::new();
@@ -288,6 +325,8 @@ pub fn import(
         let alpha_mode = material.get("alphaMode").and_then(Value::as_str).unwrap_or("OPAQUE");
         let alpha_blend = alpha_mode.eq_ignore_ascii_case("BLEND");
         let alpha_mask = alpha_mode.eq_ignore_ascii_case("MASK");
+        let unlit = extensions
+            .is_some_and(|ext| ext.get("KHR_materials_unlit").is_some());
         let alpha_cutoff = material
             .get("alphaCutoff")
             .and_then(Value::as_f64)
@@ -327,6 +366,7 @@ pub fn import(
             || scatter > 0.0
             || alpha_blend
             || alpha_mask
+            || unlit
             || has_specular
             || has_sheen
         {
@@ -346,6 +386,7 @@ pub fn import(
                 alpha_blend,
                 alpha_mask,
                 alpha_cutoff,
+                unlit,
                 specular_factor,
                 specular_color_factor,
                 sheen_color_factor,

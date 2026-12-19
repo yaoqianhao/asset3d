@@ -930,8 +930,12 @@ impl ViewportApp {
         let (joint_count, skinned_vertex_count) =
             (scene.joint_matrices.len(), scene.skinned_vertex_count);
         let scene_notes = scene.notes.clone();
+        let has_punctual_lights = !scene.lights.is_empty();
         // 顶点/材质数据留给 morph、可见性与指针动画逐帧改写。
         self.scene = Some(scene);
+        // 资产自带 KHR_lights_punctual 时关掉默认主光，避免把点光源测试
+        // 场景整体打亮；用户仍可在「光源」里重新打开。
+        self.light.enabled = !has_punctual_lights;
         // 播放器状态一律清零：换资产而保留播放头，会取到旧动画的时间点。
         self.time = 0.0;
         self.playing = false;

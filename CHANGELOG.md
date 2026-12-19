@@ -17,6 +17,14 @@ AIGC:
 
 ## [Unreleased]
 
+### 新增：KHR_lights_punctual 点光源与 KHR_materials_unlit
+
+- 导入/保留 `KHR_lights_punctual` point light：颜色、intensity、range，按节点世界矩阵定位到 AIR `lights`；场景支持最多 8 个点光源。
+- 着色器按 `1/d²` + `(1-(d/range)^4)^2` 窗函数衰减，并加入相机方向的主光源；点光源场景自动关闭默认方向光，环境底噪降低到 0.08。
+- 点光源亮度按 Sample Viewer 曝光做 4 倍补偿，`PointLightIntensityTest` 的红/绿/蓝/白/灰光斑与参考截图对齐。
+- 解析 `KHR_materials_unlit`，标签材质直接输出 baseColor，不再被光照/色调映射压灰。
+- 源/AIR 截图逐像素一致；dist 重新打包。
+
 ### 修复：Sponza 中央灰色占位旗帜
 
 - Sponza 的 `material2`（默认名 `material2`）只引用一张 4×4 的 `white.png`，没有任何 PBR 贴图槽，是导出器留下的 gi_flag/未贴图横幅；视口把它当普通材质，在旗帜中央显示成一块灰面。

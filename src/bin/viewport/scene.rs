@@ -100,6 +100,8 @@ pub struct Material {
     /// glTF `alphaMode: MASK`，基色 alpha 低于 cutoff 时丢弃。
     pub alpha_mask: bool,
     pub alpha_cutoff: f32,
+    /// `KHR_materials_unlit`：直接显示 baseColor。
+    pub unlit: bool,
     /// `KHR_materials_specular`：介电 F0 的颜色/强度因子。
     pub specular_factor: f32,
     pub specular_color: [f32; 3],
@@ -266,6 +268,7 @@ impl Material {
             alpha_blend: false,
             alpha_mask: false,
             alpha_cutoff: 0.5,
+            unlit: false,
             specular_factor: 1.0,
             specular_color: [1.0, 1.0, 1.0],
             sheen_color: [0.0, 0.0, 0.0],
@@ -320,6 +323,16 @@ pub struct NodeInstance {
 }
 
 /// 一份可画的场景：合并后的顶点/索引 + 按材质切好的分区 + 取景用的包围球。
+/// 场景内点光源（世界空间）。
+#[derive(Debug, Clone)]
+pub struct SceneLight {
+    pub position: Vec3,
+    pub color: Vec3,
+    pub intensity: f32,
+    /// 0 = 无距离截断。
+    pub range: f32,
+}
+
 pub struct Scene {
     /// 当前（可能已被 morph 改写）的顶点。
     pub vertices: Vec<Vertex>,
@@ -335,6 +348,8 @@ pub struct Scene {
     pub node_visible: Vec<bool>,
     pub indices: Vec<u32>,
     pub parts: Vec<ScenePart>,
+    /// `KHR_lights_punctual` 点光源（已算到世界空间）。
+    pub lights: Vec<SceneLight>,
     /// 每个网格在世界空间的包围盒 `(mesh 下标, min, max)`：贴图面板切到某个部件时，
     /// 视口用它画一个高亮框，指明「正在编辑的是哪一块」。
     pub mesh_bounds: Vec<(usize, Vec3, Vec3)>,
@@ -753,6 +768,23 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
     let rig = Rig::new(doc, &skin_offsets, &joint_matrices);
     let base_vertices = vertices.clone();
 
+    let lights = doc
+        .lights
+        .iter()
+        .filter_map(|light| {
+            let world = world_matrix(doc, light.node as usize, &mut cache, 0);
+            let position = world.transform_point3(Vec3::ZERO);
+            if !position.is_finite() {
+                return None;
+            }
+            Some(SceneLight {
+                position,
+                color: Vec3::from_array(light.color),
+                intensity: light.intensity.max(0.0),
+                range: light.range.max(0.0),
+            })
+        })
+        .collect();
     Ok(Scene {
         triangle_count: indices.len() / 3,
         vertices,
@@ -763,6 +795,7 @@ fn merge(doc: &AirDoc, dir: &Path) -> Result<Scene, String> {
         node_visible,
         indices,
         parts,
+        lights,
         mesh_bounds,
         joint_matrices,
         skinned_vertex_count,
@@ -1718,6 +1751,7 @@ fn material_of(
         alpha_cutoff: extension
             .map(|extension| extension.alpha_cutoff.clamp(0.0, 1.0))
             .unwrap_or(0.5),
+        unlit: extension.map(|extension| extension.unlit).unwrap_or(false),
         specular_factor: extension
             .map(|extension| extension.specular_factor.max(0.0))
             .unwrap_or(1.0),
@@ -2014,6 +2048,7 @@ pub fn reference_grid() -> Scene {
         morph_instances: Vec::new(),
         node_instances: Vec::new(),
         node_visible: Vec::new(),
+        lights: Vec::new(),
         indices: Vec::new(),
         parts: Vec::new(),
         mesh_bounds: Vec::new(),

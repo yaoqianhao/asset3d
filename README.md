@@ -432,6 +432,8 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 | `KHR_animation_pointer` | `pointer_animations` | 基色 / 自发光 / 节点可见性 / 内置贴图槽位的 `KHR_texture_transform` / 体积厚度贴图；单动作导出改名时与 TRS/morph 同步，避免同一 clip 被拆开（AnimatedColorsCube） |
 | `KHR_materials_transmission` + `KHR_materials_volume` | `material_extensions` | `transmissionTexture` 遮罩 + 离屏折射 + Fresnel；`thicknessTexture` **G 通道** × thicknessFactor + attenuationColor/attenuationDistance 做 Beer-Lambert 吸收；`IOR`/`dispersion` 做折射强度与 RGB 色散；emissive 贴图参与透射；`baseColorTexture` 按 glTF 语义给透射光着色（GlassHurricaneCandleHolder 的 logo）；只有 `transmissionFactor`、没有 volume 的薄壁表镜（ChronographWatch）也走透射 |
 | `alphaMode: BLEND` / `MASK` | `material_extensions.alpha_blend` / `alpha_mask` | BLEND 先合进 `scene_color` 再采样透射，最终再叠加；MASK 按 `alphaCutoff` discard；CompareTransmission、TransmissionOrderTest 顺序可见 |
+| `KHR_lights_punctual` | `lights` | point light 的颜色/intensity/range 和节点世界位置；最多 8 个，1/d² 衰减 + range 窗函数；有资产点光源时默认关闭主方向光 |
+| `KHR_materials_unlit` | `material_extensions.unlit` | 直接输出 baseColor，跳过光照与色调映射 |
 | `KHR_materials_specular` / `KHR_materials_sheen` | `material_extensions` | 有色/HDR `specularColorFactor` 进入介电 F0；sheen 颜色/粗糙度作为掠射角丝光项（SpecularSilkPouf 红色丝光） |
 | `KHR_materials_scatter` | `material_extensions` | 4 层深度剥离 + 散射积分 + 2 尺度可分离扩散 + 深度权重合成；multiscatter 颜色、attenuation 吸收、相干折射、各向异性与 IOR 全部参与 |
 | `STEP` / `LINEAR` / `CUBICSPLINE` | `interpolation` + in/out 切线 | step 保持、linear 插值、cubic 走三次 Hermite |

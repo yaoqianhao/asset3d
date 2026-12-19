@@ -79,6 +79,17 @@ const TIMELINE_VERTICES: usize = 12;
 const TIMELINE_TRACK_COLOR: [f32; 3] = [0.06, 0.07, 0.09];
 const TIMELINE_FILL_COLOR: [f32; 3] = [1.0, 0.62, 0.24];
 
+const MAX_POINT_LIGHTS: usize = 8;
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct PointLightUniform {
+    /// xyz = 世界坐标，w = range（0 = 无截断）。
+    position_range: [f32; 4],
+    /// rgb = color * intensity。
+    color_intensity: [f32; 4],
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
@@ -87,6 +98,9 @@ struct Uniforms {
     light: [f32; 4],
     /// 相机世界坐标（w 未用）。法线贴图与 PBR 高光都要视线方向，只能在这里传。
     camera_pos: [f32; 4],
+    /// x = 点光源数量。
+    point_count: [f32; 4],
+    point_lights: [PointLightUniform; MAX_POINT_LIGHTS],
 }
 
 /// 逐分区的材质参数。16 字节对齐（`vec4`）是 uniform 布局的硬要求，
@@ -184,6 +198,7 @@ struct GpuScene {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     parts: Vec<GpuPart>,
+    lights: Vec<super::scene::SceneLight>,
     /// 蒙皮矩阵（`jointWorld × inverseBindMatrix`）的 storage buffer。
     /// 一份场景一份，顶点里的关节索引直接指进来。
     bones: wgpu::BindGroup,
@@ -1758,7 +1773,7 @@ impl Gfx {
                         alpha: [
                             if material.alpha_mask { 1.0 } else { 0.0 },
                             material.alpha_cutoff,
-                            0.0,
+                            if material.unlit { 1.0 } else { 0.0 },
                             0.0,
                         ],
                         uv: uv_uniform(&material.uv),
@@ -1880,6 +1895,7 @@ impl Gfx {
         self.scene = Some(GpuScene {
             vertices,            indices,
             parts,
+            lights: scene.lights.clone(),
             bones,
             index_count: scene.indices.len() as u32,
             // 缓冲句柄留着：bind group 会自己抓住资源，但保留一份引用能避免
@@ -2383,6 +2399,25 @@ impl Gfx {
         if light_dir.length_squared() < 0.5 {
             light_dir = fallback;
         }
+        let mut point_lights = [PointLightUniform::zeroed(); MAX_POINT_LIGHTS];
+        let mut point_count = 0usize;
+        if let Some(scene) = &self.scene {
+            for light in scene.lights.iter().take(MAX_POINT_LIGHTS) {
+                point_lights[point_count].position_range = [
+                    light.position.x,
+                    light.position.y,
+                    light.position.z,
+                    light.range,
+                ];
+                point_lights[point_count].color_intensity = [
+                    light.color.x * light.intensity,
+                    light.color.y * light.intensity,
+                    light.color.z * light.intensity,
+                    0.0,
+                ];
+                point_count += 1;
+            }
+        }
         let uniforms = Uniforms {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             light: [light_dir.x, light_dir.y, light_dir.z, light_intensity],
@@ -2390,6 +2425,8 @@ impl Gfx {
                 let eye = camera.eye();
                 [eye.x, eye.y, eye.z, 1.0]
             },
+            point_count: [point_count as f32, 0.0, 0.0, 0.0],
+            point_lights,
         };
         self.queue
             .write_buffer(&self.uniforms, 0, bytemuck::bytes_of(&uniforms));
