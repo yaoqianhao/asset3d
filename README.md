@@ -295,6 +295,8 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 ![ClearCoatTest](docs/images/clear-coat-test.png)
 
+![SheenwoodLeatherSofa](docs/images/sheenwood-leather-sofa.png)
+
 ![CompareIridescence](docs/images/compare-iridescence.png)
 
 ![CompareAnisotropy](docs/images/compare-anisotropy.png)
@@ -313,7 +315,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 ### 边界
 
-- 只支持 PNG / JPEG / TIFF（`.png` / `.jpg` / `.jpeg` / `.tif` / `.tiff`；视口解码只开了这三种特性），其它格式会被拒绝而不是「绑上了但画面纯色」；TIFF 解码后统一转 RGBA8（16 位按高 8 位保留，不做色调映射）；浏览器不支持 TIFF，所以 HTML 预览里这类贴图会退回纯色（视口与导出的 AIR 不受影响）；
+- 只支持 PNG / JPEG / TIFF / WebP（`.png` / `.jpg` / `.jpeg` / `.tif` / `.tiff` / `.webp`；视口解码开了这四种特性），其它格式会被拒绝而不是「绑上了但画面纯色」；TIFF 解码后统一转 RGBA8（16 位按高 8 位保留，不做色调映射）；浏览器不支持 TIFF，所以 HTML 预览里这类贴图会退回纯色（视口与导出的 AIR 不受影响）；
 - **`metallicFactor` 缺省值的处理**：glTF 规范里缺省是 `1.0`（纯金属），但实务中漏写这个字段的皮肤/布料资产很多，照规范渲染会变成「深色金属、像没贴图」。导入时对「没写 `metallicFactor`、没有金属/粗糙度贴图、但有基色贴图」的材质按 **非金属（0）** 处理，并在导入问题里记一条说明；显式写了 factor 或带 ORM 贴图的材质不受影响。
 - 白模没有 UV 时贴图只能采样到一个纹素：状态条会明确提示「这个网格没有 UV」；
 - 不转码、不缩放、不生成 mipmap；贴图按原字节内嵌，引擎侧自解（视口上传时会生成 mip，见上）；
@@ -324,7 +326,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 
 - **只认 `.fbx` / `.glb` / `.gltf` / `.vrm`**，外加本工具自己导出的 `.air.bin` / `.air.json`（读回）。`.obj` / `.dae` / `.usd` / `.blend` 一概不处理，也不做格式互转。
 - **只读不查盘**：所有文件访问都走宿主 `host/fs.read` / `host/fs.write` / `host/fs.stat` / `host/fs.list` 原语，插件自己不开文件句柄。因此路径必须落在宿主工作区内——越界路径由宿主闸门拒绝；插件侧不做路径预判，也不绕闸门读盘。
-- **不做纹理转码**：贴图按原字节（base64 或原样）搬运，不解 PNG/JPEG/TIFF、不生成 mipmap、不改色彩空间。**视口进程是例外**——它为了把花纹画出来会解码 PNG/JPEG/TIFF（见「视口」一节），但插件侧的输出仍不动贴图字节。
+- **不做纹理转码**：贴图按原字节（base64 或原样）搬运，不解 PNG/JPEG/TIFF/WebP、不生成 mipmap、不改色彩空间。**视口进程是例外**——它为了把花纹画出来会解码 PNG/JPEG/TIFF/WebP（见「视口」一节），但插件侧的输出仍不动贴图字节。
 - **不烘焙**：节点 TRS 原样进 AIR，顶点保持 mesh 局部空间（蒙皮/骨骼动画都靠节点链与关节矩阵在引擎侧还原）。HTML 预览不做蒙皮变形；视口按绑定姿态做（见「视口」一节）。
 - **动画只到「轨道级求值」**：`air::AirTrack::sample_at` 能按时间算出某节点的 TRS，`AirAnimation::apply_at` 把它写回节点，`wrap_time` 负责循环相位；插值只有 `linear` 与 `step`（`CUBICSPLINE` 的切线在提取阶段就丢了，降级为 `linear`，见 `interpolation` 字段）。父子链叠加、`skin` 权重与蒙皮变形不在这一层——它们的输入是关节矩阵，属于消费端。
 - **不做网格优化**：不去重顶点、不重排索引、不生成 LOD；只有预览在超预算时才截断三角形（见下）。
@@ -456,6 +458,7 @@ v1 的绑定文件（没有 `slot`）照常能读：缺槽位按基色处理。
 | `KHR_materials_transmission` + `KHR_materials_volume` | `material_extensions` | `transmissionTexture` 遮罩 + 离屏折射 + Fresnel；`thicknessTexture` **G 通道** × thicknessFactor + attenuationColor/attenuationDistance 做 Beer-Lambert 吸收；`IOR`/`dispersion` 做折射强度与 RGB 色散；emissive 贴图参与透射；`baseColorTexture` 按 glTF 语义给透射光着色（GlassHurricaneCandleHolder 的 logo）；只有 `transmissionFactor`、没有 volume 的薄壁表镜（ChronographWatch）也走透射 |
 | `alphaMode: BLEND` / `MASK` | `material_extensions.alpha_blend` / `alpha_mask` | BLEND 先合进 `scene_color` 再采样透射，最终再叠加；MASK 按 `alphaCutoff` discard；CompareTransmission、TransmissionOrderTest 顺序可见 |
 | `KHR_lights_punctual` | `lights` | point/spot 的颜色、intensity、range、spot 内外锥角和节点世界位置/方向；最多 8 个；点光源 1/d² + range 窗函数；spot 追加锥衰减；按 `KHR_node_visibility` 动态过滤，支持 `KHR_animation_pointer` 可见性动画 |
+| `EXT_texture_webp` | `textures` | 从 `textures[].extensions.EXT_texture_webp.source` 解析 image 下标；视口启用 WebP 解码，基色/法线/ORM 纹理均可正常上传 |
 | `KHR_materials_unlit` | `material_extensions.unlit` | 直接输出 baseColor，跳过光照与色调映射 |
 | `KHR_materials_specular` / `KHR_materials_sheen` | `material_extensions` | 有色/HDR `specularColorFactor` 进入介电 F0；sheen 颜色/粗糙度作为掠射角丝光项（SpecularSilkPouf 红色丝光） |
 | `KHR_materials_clearcoat` | `material_extensions` | factor / roughness / normal 纹理 + clearcoat 介电高光；direct 与 IBL 均按 factor × Fresnel 覆盖底层；无 punctual light 时低粗糙度高光做 HDR 环境亮度补足 |

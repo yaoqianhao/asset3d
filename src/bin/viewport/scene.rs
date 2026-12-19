@@ -2006,16 +2006,19 @@ fn read_texture_bytes(dir: &Path, texture: &AirTexture) -> Option<Vec<u8>> {
     read_sibling(dir, relative)
 }
 
-/// 解码成 RGBA8。只认 PNG / JPEG / TIFF —— 与 Cargo 特性一致，其它格式直接说清楚。
+/// 解码成 RGBA8。只认 PNG / JPEG / TIFF / WebP —— 与 Cargo 特性一致，其它格式直接说清楚。
 fn decode(raw: &[u8], texture: &AirTexture) -> Result<TexImage, String> {
     let format = image::guess_format(raw)
-        .map_err(|_| "不是可识别的图片数据（PNG / JPEG / TIFF 都不像）".to_string())?;
+        .map_err(|_| "不是可识别的图片数据（PNG / JPEG / TIFF / WebP 都不像）".to_string())?;
     if !matches!(
         format,
-        image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::Tiff
+        image::ImageFormat::Png
+            | image::ImageFormat::Jpeg
+            | image::ImageFormat::Tiff
+            | image::ImageFormat::WebP
     ) {
         return Err(format!(
-            "格式 {format:?} 不在视口支持范围内（只有 PNG / JPEG / TIFF）"
+            "格式 {format:?} 不在视口支持范围内（只有 PNG / JPEG / TIFF / WebP）"
         ));
     }
     let image = image::load_from_memory_with_format(raw, format)
@@ -2525,7 +2528,7 @@ mod tests {
         assert_eq!(percent_decode("a%zz.png"), "a%zz.png");
     }
 
-    /// 只认 PNG / JPEG / TIFF：其它格式给明确原因，让 `notes` 能说清为什么是纯色。
+/// 只认 PNG / JPEG / TIFF / WebP：其它格式给明确原因，让 `notes` 能说清为什么是纯色。
     #[test]
     fn unsupported_image_formats_are_rejected() {
         let mut bmp = vec![0u8; 64];

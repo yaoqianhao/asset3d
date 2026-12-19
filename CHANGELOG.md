@@ -17,6 +17,14 @@ AIGC:
 
 ## [Unreleased]
 
+### 修复：SheenwoodLeatherSofa 颜色变成黑白
+
+- 根因：资产所有纹理通过 `EXT_texture_webp` 引用，`textures` 顶层没有 `source`，且视口只允许 PNG/JPEG/TIFF，导致基色、法线和 ORM 纹理全部缺失，沙发退化成灰白。
+- `resolve_texture` 支持从 `textures[].extensions.EXT_texture_webp.source` 解析 image 下标。
+- 视口图片解码支持 WebP（`image` 开启 `webp` feature，`decode` 接受 `ImageFormat::WebP`）。
+- 增加 `EXT_texture_webp` 材质贴图解析单测。
+- `SheenwoodLeatherSofa` 源/AIR 渲染逐像素一致；完整测试通过；dist 重新打包。
+
 ### 修复：ClearCoatTest 与参考截图不一致
 
 - 根因：程序化棚拍环境按 LDR 亮度构建，黑漆/清漆的 4% Fresnel 反射在 0.03 粗糙度下被压到几乎不可见，导致 `Coating Only` 列和 clearcoat 行看起来没有涂层高光。

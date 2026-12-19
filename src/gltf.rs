@@ -1505,7 +1505,15 @@ fn resolve_texture(
 ) -> Option<u32> {
     let texture_index = texture_json?.get("index")?.as_u64()?;
     let texture = g.array("textures").get(texture_index as usize)?;
-    let image_index = texture.get("source")?.as_u64()?;
+    // `EXT_texture_webp` 的纹理会把 source 放在扩展里，顶层可能没有 source。
+    let image_index = texture
+        .get("source")
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            texture
+                .pointer("/extensions/EXT_texture_webp/source")
+                .and_then(Value::as_u64)
+        })?;
     texture_of_image.get(&(image_index as u32)).copied()
 }
 
@@ -2552,6 +2560,28 @@ mod tests {
             build_material(&g, &json["materials"][0], 0, &map, &mut textures);
         assert!(defaulted, "缺省 metallicFactor + 基色贴图应走非金属兜底");
         assert_eq!(material.metallic, 0.0);
+    }
+
+    /// `EXT_texture_webp` 的纹理通常没有顶层 `source`，只能从扩展里取 image 下标。
+    #[test]
+    fn ext_texture_webp_source_is_resolved() {
+        let json = json!({
+            "materials": [{
+                "pbrMetallicRoughness": { "baseColorTexture": { "index": 0 } }
+            }],
+            "textures": [{
+                "extensions": { "EXT_texture_webp": { "source": 0 } }
+            }],
+            "images": [{ "uri": "sofa.webp", "mimeType": "image/webp" }]
+        });
+        let notes = std::cell::RefCell::new(Vec::new());
+        let g = Gltf { json: &json, notes };
+        let mut map = HashMap::new();
+        map.insert(0u32, 0u32);
+        let mut textures = Vec::new();
+        let (material, _) =
+            build_material(&g, &json["materials"][0], 0, &map, &mut textures);
+        assert_eq!(material.base_color_texture, Some(0));
     }
 
     /// 显式 `metallicFactor` 与打包 ORM 贴图都要尊重，不能被兜底改写。
